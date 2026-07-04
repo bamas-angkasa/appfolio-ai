@@ -1,0 +1,5 @@
+const base=process.env.NEXT_PUBLIC_API_URL??"http://localhost:8080";
+export type WorkOrder={ID:string;AppFolioID:string;Status:string;Property:string;Unit?:string;Priority?:string;Type?:string;Description?:string;AssignedUser?:string;Tenant?:string;Homeowner?:string;Owner?:string;Vendor?:string;CostTotal?:number;CreatedAt?:string;LastSyncedAt:string;SourceReport:string;SourceRowID:string};
+export type SyncRun={ID:string;SourceKey:string;Status:string;Pages:number;Rows:number;Mapped:number;Failed:number;StartedAt?:string;FinishedAt?:string;ErrorSummary?:string};
+async function get<T>(path:string):Promise<T>{const token=process.env.API_SERVER_TOKEN;if(!token)throw new Error("API_SERVER_TOKEN is required");const r=await fetch(base+path,{cache:"no-store",headers:{Authorization:`Bearer ${token}`}});if(!r.ok)throw new Error(`API ${r.status}`);return r.json()}
+export const api={workOrders:()=>get<{items:WorkOrder[]}>("/api/v1/work-orders"),workOrder:(id:string)=>get<WorkOrder>(`/api/v1/work-orders/${id}`),runs:()=>get<{items:SyncRun[]}>("/api/v1/sync-runs")};

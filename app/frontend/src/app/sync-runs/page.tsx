@@ -1,0 +1,2 @@
+import {api} from "../../lib/api";
+export default async function Page(){const {items}=await api.runs();return <><h1>Report sync runs</h1><p>Immutable executions and raw-before-normalized results.</p><div className="table">{items.map(r=><div className="tr" key={r.ID}><b>{r.SourceKey}</b><span>{r.Status}</span><span>{r.Pages} pages</span><span>{r.Mapped}/{r.Rows} mapped</span><span>{r.Failed} failed</span></div>)}</div></>}
