@@ -1,0 +1,150 @@
+package reports
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestStandardPOSTThenPaginationGET(t *testing.T) {
+	calls := 0
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("id:secret")) {
+			t.Error("missing Basic Auth")
+		}
+		if calls == 1 {
+			if r.Method != http.MethodPost {
+				t.Errorf("first method=%s", r.Method)
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["limit"] != float64(5000) || body["paginate_results"] != true {
+				t.Errorf("body=%v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{map[string]any{"id": 1}}, "next_page_url": server.URL + "/cached?token=secret"})
+			return
+		}
+		if r.Method != http.MethodGet {
+			t.Errorf("page method=%s", r.Method)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	pages := 0
+	err := c.Run(context.Background(), "run-1", Definition{Key: "work_order", Kind: Standard, Endpoint: "work_order.json"}, map[string]any{"paginate_results": true}, func(_ int, _ Page) error { pages++; return nil })
+	if err != nil || pages != 2 || calls != 2 {
+		t.Fatalf("pages=%d calls=%d err=%v", pages, calls, err)
+	}
+}
+
+func TestSavedGETHasNoBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method=%s", r.Method)
+		}
+		if r.ContentLength > 0 {
+			t.Errorf("saved report had a body")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	err := c.Run(context.Background(), "run", Definition{Key: "saved", Kind: Saved, UUID: "abc-123"}, nil, func(int, Page) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPaginationLoopRejected(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "next_page_url": server.URL + "/loop"})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+	if err == nil {
+		t.Fatal("pagination loop accepted")
+	}
+}
+
+func TestRetryClassification(t *testing.T) {
+	tests := []struct{ status, wantCalls int }{{http.StatusUnauthorized, 1}, {http.StatusBadRequest, 1}, {http.StatusTooManyRequests, 4}, {http.StatusInternalServerError, 4}}
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(tt.status) }))
+			defer server.Close()
+			c := testClient(t, server.URL)
+			c.sleep = func(context.Context, time.Duration) error { return nil }
+			_ = c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+			if calls != tt.wantCalls {
+				t.Fatalf("calls=%d want=%d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestMalformedAndMissingResultsRejected(t *testing.T) {
+	for name, body := range map[string]string{"malformed": "{", "missing": "{}"} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+			defer server.Close()
+			c := testClient(t, server.URL)
+			if err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil }); err == nil {
+				t.Fatal("invalid response accepted")
+			}
+		})
+	}
+}
+
+func TestCancellationStopsRetrySleep(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.sleep = func(context.Context, time.Duration) error { cancel(); return context.Canceled }
+	err := c.Run(ctx, "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestRollingLimiterWaitsAfterSeven(t *testing.T) {
+	now := time.Unix(100, 0)
+	waits := 0
+	l := newRollingLimiter(7, 15*time.Second)
+	l.now = func() time.Time { return now }
+	l.sleep = func(context.Context, time.Duration) error { waits++; now = now.Add(15 * time.Second); return nil }
+	for i := 0; i < 8; i++ {
+		if err := l.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if waits != 1 {
+		t.Fatalf("waits=%d", waits)
+	}
+}
+
+func testClient(t *testing.T, base string) *Client {
+	t.Helper()
+	c, err := NewClient(base, "id", "secret", 5000, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.logger = slog.New(slog.NewTextHandler(ioDiscard{}, nil))
+	return c
+}
+
+type ioDiscard struct{}
+
+func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
