@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS canonical_external_refs,communications,financial_snapshots,work_order_costs,work_order_participants,work_orders,vendors,homeowners,owners,tenant_occupancies,person_roles,people,units,properties,sync_errors,appfolio_report_rows,appfolio_report_runs,appfolio_report_sources,organizations CASCADE;
+DROP TYPE IF EXISTS sync_status;
+DROP TYPE IF EXISTS report_kind;
