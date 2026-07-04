@@ -1,0 +1,7 @@
+.env
+*.log
+.next/
+node_modules/
+bin/
+coverage/
+*.tsbuildinfo
