@@ -1,0 +1,161 @@
+package http
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/example/appfolio-ai-assistant/backend/internal/config"
+	"github.com/example/appfolio-ai-assistant/backend/internal/reports"
+	"github.com/example/appfolio-ai-assistant/backend/internal/repository"
+	syncservice "github.com/example/appfolio-ai-assistant/backend/internal/sync"
+	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
+)
+
+const actorKey = "actor"
+
+type actor struct{ OrganizationID, Role string }
+type handler struct {
+	repo     *repository.Postgres
+	registry reports.Registry
+	sync     *syncservice.Service
+}
+
+func New(cfg config.Config, repo *repository.Postgres, registry reports.Registry) *echo.Echo {
+	e := echo.New()
+	e.HideBanner = true
+	e.Use(middleware.RequestID(), middleware.Recover(), middleware.Secure(), middleware.CORSWithConfig(middleware.CORSConfig{AllowOrigins: []string{cfg.WebOrigin}, AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodOptions}, AllowHeaders: []string{echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID}}))
+	var runner reports.Runner
+	if cfg.AppFolioMode == "fixtures" {
+		runner = reports.FixtureRunner{}
+	} else if cfg.AppFolioBaseURL != "" {
+		runner, _ = reports.NewClient(cfg.AppFolioBaseURL, cfg.AppFolioClientID, cfg.AppFolioClientSecret, cfg.PageSize, cfg.Timeout)
+	}
+	h := handler{repo: repo, registry: registry, sync: syncservice.New(repo, registry, runner)}
+	e.GET("/health/live", func(c echo.Context) error { return c.JSON(200, map[string]string{"status": "ok"}) })
+	e.GET("/health/ready", h.ready)
+	g := e.Group("/api/v1", authenticate(cfg))
+	g.POST("/sync-runs", h.runSync, requireManager)
+	g.GET("/sync-runs", h.listRuns)
+	g.GET("/sync-runs/:id", h.getRun)
+	g.GET("/integration-health", h.health)
+	g.GET("/work-orders", h.listWorkOrders)
+	g.GET("/work-orders/:id", h.getWorkOrder)
+	g.GET("/properties", func(c echo.Context) error { return h.directory(c, "properties") })
+	g.GET("/units", func(c echo.Context) error { return h.directory(c, "units") })
+	g.GET("/tenants", func(c echo.Context) error { return h.directory(c, "tenants") })
+	g.GET("/owners", func(c echo.Context) error { return h.directory(c, "owners") }, requireManager)
+	g.GET("/vendors", func(c echo.Context) error { return h.directory(c, "vendors") })
+	g.GET("/reports", h.listReports, requireManager)
+	return e
+}
+
+func authenticate(cfg config.Config) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			token := strings.TrimPrefix(c.Request().Header.Get(echo.HeaderAuthorization), "Bearer ")
+			role := ""
+			if secureEqual(token, cfg.ManagerToken) {
+				role = "manager"
+			} else if secureEqual(token, cfg.StaffToken) {
+				role = "staff"
+			}
+			if role == "" {
+				return problem(c, 401, "unauthorized", "valid bearer token required")
+			}
+			c.Set(actorKey, actor{OrganizationID: cfg.OrganizationID, Role: role})
+			return next(c)
+		}
+	}
+}
+func requireManager(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		if currentActor(c).Role != "manager" {
+			return problem(c, 403, "forbidden", "manager role required")
+		}
+		return next(c)
+	}
+}
+func secureEqual(a, b string) bool {
+	return len(a) == len(b) && len(a) > 0 && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+func currentActor(c echo.Context) actor { value, _ := c.Get(actorKey).(actor); return value }
+
+func (h handler) ready(c echo.Context) error {
+	if err := h.repo.Ready(c.Request().Context()); err != nil {
+		return problem(c, 503, "database_unavailable", err.Error())
+	}
+	return c.JSON(200, map[string]string{"status": "ok"})
+}
+
+type syncRequest struct {
+	ReportKey string         `json:"report_key"`
+	Filters   map[string]any `json:"filters"`
+}
+
+func (h handler) runSync(c echo.Context) error {
+	var req syncRequest
+	if err := c.Bind(&req); err != nil {
+		return problem(c, 400, "invalid_request", err.Error())
+	}
+	id, err := h.sync.Run(c.Request().Context(), currentActor(c).OrganizationID, req.ReportKey, req.Filters)
+	if err != nil {
+		return problem(c, 502, "sync_failed", err.Error())
+	}
+	return c.JSON(201, map[string]string{"id": id})
+}
+func (h handler) listRuns(c echo.Context) error {
+	items, err := h.repo.ListRuns(c.Request().Context(), currentActor(c).OrganizationID)
+	if err != nil {
+		return problem(c, 500, "query_failed", err.Error())
+	}
+	return c.JSON(200, map[string]any{"items": items})
+}
+func (h handler) getRun(c echo.Context) error {
+	item, err := h.repo.GetRun(c.Request().Context(), currentActor(c).OrganizationID, c.Param("id"))
+	if err != nil {
+		return problem(c, 404, "not_found", "sync run not found")
+	}
+	return c.JSON(200, item)
+}
+func (h handler) directory(c echo.Context, kind string) error {
+	raw, err := h.repo.Directory(c.Request().Context(), currentActor(c).OrganizationID, kind)
+	if err != nil {
+		return problem(c, 500, "query_failed", err.Error())
+	}
+	var items any
+	if err = json.Unmarshal(raw, &items); err != nil {
+		return problem(c, 500, "encoding_failed", err.Error())
+	}
+	return c.JSON(200, map[string]any{"items": items})
+}
+func (h handler) listWorkOrders(c echo.Context) error {
+	items, err := h.repo.ListWorkOrders(c.Request().Context(), currentActor(c).OrganizationID)
+	if err != nil {
+		return problem(c, 500, "query_failed", err.Error())
+	}
+	return c.JSON(200, map[string]any{"items": items})
+}
+func (h handler) getWorkOrder(c echo.Context) error {
+	a := currentActor(c)
+	item, err := h.repo.GetWorkOrder(c.Request().Context(), a.OrganizationID, c.Param("id"), a.Role == "manager")
+	if err != nil {
+		return problem(c, 404, "not_found", "work order not found")
+	}
+	return c.JSON(200, item)
+}
+func (h handler) health(c echo.Context) error {
+	runs, err := h.repo.ListRuns(c.Request().Context(), currentActor(c).OrganizationID)
+	if err != nil {
+		return problem(c, 500, "query_failed", err.Error())
+	}
+	return c.JSON(200, map[string]any{"official_source": "appfolio_reports_api", "recent_runs": runs})
+}
+func (h handler) listReports(c echo.Context) error {
+	return c.JSON(200, map[string]any{"items": h.registry})
+}
+func problem(c echo.Context, status int, code, detail string) error {
+	return c.JSON(status, map[string]any{"type": "about:blank", "title": http.StatusText(status), "status": status, "code": code, "detail": detail, "request_id": c.Response().Header().Get(echo.HeaderXRequestID)})
+}
