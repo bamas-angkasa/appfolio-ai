@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -15,6 +16,7 @@ type Store interface {
 	StorePage(context.Context, string, string, int, []map[string]any) ([]repository.RawRow, error)
 	MapRow(context.Context, string, string, string, map[string]any) error
 	UpdateRunCounts(context.Context, string, int, int) error
+	RecordRunError(context.Context, string, string, bool, string, string) error
 	RowsForReplay(context.Context, string, string) ([]repository.ReplayRow, error)
 }
 
@@ -57,6 +59,13 @@ func (s *Service) Execute(ctx context.Context, org, id, key string, filters map[
 	}
 	d, payload, err := s.registry.Resolve(key, filters)
 	if err != nil {
+		retryable, code := false, "report_execution_failed"
+		var httpError *reports.HTTPError
+		if errors.As(err, &httpError) {
+			retryable = httpError.Retryable
+			code = fmt.Sprintf("appfolio_http_%d", httpError.StatusCode)
+		}
+		_ = s.repo.RecordRunError(ctx, id, "report_execution", retryable, code, err.Error())
 		_ = s.repo.SetRunStatus(ctx, id, "failed", err.Error())
 		return err
 	}
@@ -80,6 +89,13 @@ func (s *Service) Execute(ctx context.Context, org, id, key string, filters map[
 		return s.repo.UpdateRunCounts(ctx, id, mapped, failed)
 	})
 	if err != nil {
+		retryable, code := false, "report_execution_failed"
+		var httpError *reports.HTTPError
+		if errors.As(err, &httpError) {
+			retryable = httpError.Retryable
+			code = fmt.Sprintf("appfolio_http_%d", httpError.StatusCode)
+		}
+		_ = s.repo.RecordRunError(ctx, id, "report_execution", retryable, code, err.Error())
 		_ = s.repo.SetRunStatus(ctx, id, "failed", err.Error())
 		return err
 	}

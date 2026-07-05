@@ -182,7 +182,7 @@ func (c *Client) request(ctx context.Context, method, target string, body []byte
 				}
 				continue
 			}
-			return Page{}, "", requestErr
+			return Page{}, "", errors.New("AppFolio network request failed after retry budget")
 		}
 		data, readErr := io.ReadAll(io.LimitReader(res.Body, c.maxResponseBytes+1))
 		res.Body.Close()

@@ -19,6 +19,12 @@ type memoryStore struct {
 	replayRows     []repository.ReplayRow
 }
 
+type failingRunner struct{ err error }
+
+func (f failingRunner) Run(context.Context, string, reports.Definition, map[string]any, func(int, reports.Page) error) error {
+	return f.err
+}
+
 func (m *memoryStore) RowsForReplay(context.Context, string, string) ([]repository.ReplayRow, error) {
 	return m.replayRows, nil
 }
@@ -52,6 +58,10 @@ func (m *memoryStore) UpdateRunCounts(_ context.Context, _ string, mapped, faile
 	m.mapped, m.failed = mapped, failed
 	return nil
 }
+func (m *memoryStore) RecordRunError(context.Context, string, string, bool, string, string) error {
+	m.events = append(m.events, "run-error")
+	return nil
+}
 
 func TestFixtureSyncPersistsRawBeforeMapping(t *testing.T) {
 	store := &memoryStore{}
@@ -80,6 +90,18 @@ func TestRowFailureProducesPartialStatus(t *testing.T) {
 	}
 	if store.statuses[len(store.statuses)-1] != "partially_failed" || store.failed != 1 {
 		t.Fatalf("statuses=%v failed=%d", store.statuses, store.failed)
+	}
+}
+
+func TestReportFailureProducesFailedStatusAndStructuredError(t *testing.T) {
+	store := &memoryStore{}
+	service := New(store, reports.DefaultRegistry(config.Config{}), failingRunner{err: &reports.HTTPError{StatusCode: 429, Retryable: true}})
+	_, err := service.Run(context.Background(), "org", "property_directory", nil)
+	if err == nil {
+		t.Fatal("report failure was ignored")
+	}
+	if store.statuses[len(store.statuses)-1] != "failed" || store.events[len(store.events)-2] != "run-error" {
+		t.Fatalf("statuses=%v events=%v", store.statuses, store.events)
 	}
 }
 

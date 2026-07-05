@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func TestStandardPOSTThenPaginationGET(t *testing.T) {
+func TestStandardPOSTThenPaginationPOST(t *testing.T) {
 	calls := 0
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +53,47 @@ func TestStandardPOSTThenPaginationGET(t *testing.T) {
 	err := c.Run(context.Background(), "run-1", Definition{Key: "work_order", Kind: Standard, Endpoint: "work_order.json"}, map[string]any{"paginate_results": true}, func(_ int, _ Page) error { pages++; return nil })
 	if err != nil || pages != 2 || calls != 2 {
 		t.Fatalf("pages=%d calls=%d err=%v", pages, calls, err)
+	}
+}
+
+func TestRollingLimiterUsesSevenRequestWindow(t *testing.T) {
+	limiter := newRollingLimiter(7, 15*time.Second)
+	now := time.Unix(100, 0)
+	limiter.now = func() time.Time { return now }
+	waits := 0
+	limiter.sleep = func(_ context.Context, duration time.Duration) error {
+		waits++
+		now = now.Add(duration)
+		return nil
+	}
+	for range 8 {
+		if err := limiter.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if waits != 1 || len(limiter.times) != 1 {
+		t.Fatalf("waits=%d current_window=%d", waits, len(limiter.times))
+	}
+}
+
+func TestPaginationDoesNotConsumeInitialRunCapacity(t *testing.T) {
+	calls := 0
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		next := ""
+		if calls == 1 {
+			next = server.URL + "/cached"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "next_page_url": next})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	if err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, nil, func(int, Page) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || len(c.limiter.times) != 1 {
+		t.Fatalf("HTTP calls=%d limiter capacity used=%d", calls, len(c.limiter.times))
 	}
 }
 
