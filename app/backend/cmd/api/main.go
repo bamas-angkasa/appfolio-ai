@@ -28,6 +28,10 @@ func main() {
 	}
 	defer repo.Close()
 	registry := reports.DefaultRegistry(cfg)
+	if err = repo.UpsertReportSources(ctx, cfg.OrganizationID, registry); err != nil {
+		slog.Error("report registry persistence failed", "error", err)
+		os.Exit(1)
+	}
 	server := httpapi.New(cfg, repo, registry)
 	go func() {
 		if err := server.Start(cfg.HTTPAddr); err != nil {

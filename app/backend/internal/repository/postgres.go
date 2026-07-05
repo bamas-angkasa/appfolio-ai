@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/example/appfolio-ai-assistant/backend/internal/reports"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -37,6 +38,22 @@ func NewPostgres(ctx context.Context, url, organizationID string) (*Postgres, er
 func (p *Postgres) Close()                          { p.Pool.Close() }
 func (p *Postgres) Ready(ctx context.Context) error { return p.Pool.Ping(ctx) }
 
+func (p *Postgres) UpsertReportSources(ctx context.Context, org string, registry reports.Registry) error {
+	tx, err := p.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	for _, definition := range registry {
+		required, _ := json.Marshal(definition.RequiredFields)
+		configuration, _ := json.Marshal(map[string]any{"display_name": definition.DisplayName, "optional_ids": definition.OptionalIDs, "allowed_filters": definition.AllowedFilters, "default_payload": definition.DefaultPayload})
+		if _, err = tx.Exec(ctx, `INSERT INTO appfolio_report_sources(organization_id,registry_key,kind,endpoint,saved_uuid,entity_target,sync_mode,required_fields,config,enabled) VALUES($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10) ON CONFLICT(organization_id,registry_key) DO UPDATE SET kind=excluded.kind,endpoint=excluded.endpoint,saved_uuid=excluded.saved_uuid,entity_target=excluded.entity_target,sync_mode=excluded.sync_mode,required_fields=excluded.required_fields,config=excluded.config,enabled=excluded.enabled`, org, definition.Key, definition.Kind, definition.Endpoint, definition.UUID, definition.Entity, definition.SyncMode, required, configuration, definition.Enabled); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 func (p *Postgres) CreateRun(ctx context.Context, org, source string, filters map[string]any) (string, error) {
 	var id string
 	b, _ := json.Marshal(filters)
@@ -44,7 +61,7 @@ func (p *Postgres) CreateRun(ctx context.Context, org, source string, filters ma
 	return id, err
 }
 func (p *Postgres) SetRunStatus(ctx context.Context, id, status, summary string) error {
-	_, err := p.Pool.Exec(ctx, `UPDATE appfolio_report_runs SET status=$2,error_summary=NULLIF($3,''),started_at=CASE WHEN $2='running' THEN now() ELSE started_at END,finished_at=CASE WHEN $2 IN ('succeeded','failed','partially_failed') THEN now() ELSE finished_at END WHERE id=$1`, id, status, summary)
+	_, err := p.Pool.Exec(ctx, `UPDATE appfolio_report_runs SET status=$2::sync_status,error_summary=NULLIF($3,''),started_at=CASE WHEN $2::text='running' THEN coalesce(started_at,now()) ELSE started_at END,finished_at=CASE WHEN $2::text IN ('succeeded','failed','partially_failed') THEN now() ELSE finished_at END WHERE id=$1`, id, status, summary)
 	return err
 }
 func (p *Postgres) UpdateRunCounts(ctx context.Context, id string, mapped, failed int) error {
@@ -246,16 +263,27 @@ func (p *Postgres) RowsForReplay(ctx context.Context, org, runID string) ([]Repl
 }
 
 type Run struct {
-	ID           string     `json:"id"`
-	SourceKey    string     `json:"source_key"`
-	Status       string     `json:"status"`
-	Pages        int        `json:"pages_processed"`
-	Rows         int        `json:"rows_received"`
-	Mapped       int        `json:"rows_mapped"`
-	Failed       int        `json:"rows_failed"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	FinishedAt   *time.Time `json:"finished_at,omitempty"`
-	ErrorSummary *string    `json:"error_summary,omitempty"`
+	ID           string      `json:"id"`
+	SourceKey    string      `json:"source_key"`
+	Status       string      `json:"status"`
+	Pages        int         `json:"pages_processed"`
+	Rows         int         `json:"rows_received"`
+	Mapped       int         `json:"rows_mapped"`
+	Failed       int         `json:"rows_failed"`
+	StartedAt    *time.Time  `json:"started_at,omitempty"`
+	FinishedAt   *time.Time  `json:"finished_at,omitempty"`
+	ErrorSummary *string     `json:"error_summary,omitempty"`
+	Errors       []SyncError `json:"errors,omitempty"`
+}
+
+type SyncError struct {
+	ID        string    `json:"id"`
+	RowID     *string   `json:"row_id,omitempty"`
+	Stage     string    `json:"stage"`
+	Retryable bool      `json:"retryable"`
+	Code      string    `json:"code"`
+	Message   string    `json:"message"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type PendingRun struct {
@@ -309,6 +337,22 @@ func (p *Postgres) ListRuns(ctx context.Context, org string) ([]Run, error) {
 func (p *Postgres) GetRun(ctx context.Context, org, id string) (Run, error) {
 	var r Run
 	err := p.Pool.QueryRow(ctx, `SELECT id,source_key,status,pages_processed,rows_received,rows_mapped,rows_failed,started_at,finished_at,error_summary FROM appfolio_report_runs WHERE organization_id=$1 AND id=$2`, org, id).Scan(&r.ID, &r.SourceKey, &r.Status, &r.Pages, &r.Rows, &r.Mapped, &r.Failed, &r.StartedAt, &r.FinishedAt, &r.ErrorSummary)
+	if err != nil {
+		return r, err
+	}
+	rows, queryErr := p.Pool.Query(ctx, `SELECT id,row_id,stage,retryable,code,safe_message,created_at FROM sync_errors WHERE run_id=$1 ORDER BY created_at`, id)
+	if queryErr != nil {
+		return r, queryErr
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item SyncError
+		if scanErr := rows.Scan(&item.ID, &item.RowID, &item.Stage, &item.Retryable, &item.Code, &item.Message, &item.CreatedAt); scanErr != nil {
+			return r, scanErr
+		}
+		r.Errors = append(r.Errors, item)
+	}
+	err = rows.Err()
 	return r, err
 }
 

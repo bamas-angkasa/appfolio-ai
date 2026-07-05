@@ -33,7 +33,12 @@ func main() {
 		slog.Error("report runner unavailable", "error", err)
 		os.Exit(1)
 	}
-	service := syncservice.New(repo, reports.DefaultRegistry(cfg), runner)
+	registry := reports.DefaultRegistry(cfg)
+	if err = repo.UpsertReportSources(ctx, cfg.OrganizationID, registry); err != nil {
+		slog.Error("report registry persistence failed", "error", err)
+		os.Exit(1)
+	}
+	service := syncservice.New(repo, registry, runner)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	slog.Info("sync worker ready")
