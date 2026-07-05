@@ -9,7 +9,7 @@ Requirements: Docker with Compose, or Go 1.23, Node 22, and PostgreSQL 16.
 ```powershell
 Copy-Item .env.example .env
 # Add APPFOLIO_BASE_URL, APPFOLIO_CLIENT_ID, and APPFOLIO_CLIENT_SECRET.
-docker compose -f infra/docker-compose.yml up --build
+docker compose --env-file .env -f infra/docker-compose.yml up --build
 ```
 
 Dashboard: `http://localhost:3000`; readiness: `http://localhost:8080/health/ready`.
@@ -26,14 +26,15 @@ Standard filters are allow-listed. Saved UUIDs come from environment variables a
 ## Verify
 
 ```powershell
-cd app/backend
-go mod tidy
-go test ./...
-go vet ./...
-cd ../frontend
-npm install
-npm run typecheck
-npm run build
+.\scripts\verify.ps1
 ```
 
-No AppFolio writes, AI sending, or core browser-cookie dependency exists. Production authentication, RLS activation, queue-backed jobs, and mapper replay remain documented TODOs.
+Set `TEST_DATABASE_URL` to a disposable PostgreSQL database before running the verifier to include destructive migration, RLS, idempotency, raw-row preservation, and six-report integration coverage.
+
+After the Compose stack is running in fixture mode:
+
+```powershell
+.\scripts\smoke.ps1
+```
+
+No AppFolio writes, AI sending, or core browser-cookie dependency exists. The MVP includes manager/staff bearer-token authorization, forced PostgreSQL RLS, database-backed queued jobs, and mapper replay. Production identity-provider integration, scheduling, and retention automation remain documented follow-up work.
