@@ -15,7 +15,25 @@ type Store interface {
 	StorePage(context.Context, string, string, int, []map[string]any) ([]repository.RawRow, error)
 	MapRow(context.Context, string, string, string, map[string]any) error
 	UpdateRunCounts(context.Context, string, int, int) error
+	RowsForReplay(context.Context, string, string) ([]repository.ReplayRow, error)
 }
+
+func (s *Service) Replay(ctx context.Context, org, runID string) (map[string]int, error) {
+	rows, err := s.repo.RowsForReplay(ctx, org, runID)
+	if err != nil {
+		return nil, err
+	}
+	mapped, failed := 0, 0
+	for _, row := range rows {
+		if mapErr := s.repo.MapRow(ctx, org, row.Source, row.ID, row.Raw); mapErr != nil {
+			failed++
+		} else {
+			mapped++
+		}
+	}
+	return map[string]int{"selected": len(rows), "mapped": mapped, "failed": failed}, nil
+}
+
 type Service struct {
 	repo     Store
 	registry reports.Registry
@@ -25,20 +43,25 @@ type Service struct {
 func New(repo Store, registry reports.Registry, client reports.Runner) *Service {
 	return &Service{repo: repo, registry: registry, client: client}
 }
-func (s *Service) Run(ctx context.Context, org, key string, filters map[string]any) (string, error) {
+
+func (s *Service) Queue(ctx context.Context, org, key string, filters map[string]any) (string, error) {
+	if _, _, err := s.registry.Resolve(key, filters); err != nil {
+		return "", err
+	}
+	return s.repo.CreateRun(ctx, org, key, filters)
+}
+
+func (s *Service) Execute(ctx context.Context, org, id, key string, filters map[string]any) error {
 	if s.client == nil {
-		return "", fmt.Errorf("AppFolio client is not configured")
+		return fmt.Errorf("AppFolio runner is not configured")
 	}
 	d, payload, err := s.registry.Resolve(key, filters)
 	if err != nil {
-		return "", err
-	}
-	id, err := s.repo.CreateRun(ctx, org, key, filters)
-	if err != nil {
-		return "", err
+		_ = s.repo.SetRunStatus(ctx, id, "failed", err.Error())
+		return err
 	}
 	if err = s.repo.SetRunStatus(ctx, id, "running", ""); err != nil {
-		return id, err
+		return err
 	}
 	mapped, failed := 0, 0
 	err = s.client.Run(ctx, id, d, payload, func(page int, p reports.Page) error {
@@ -58,16 +81,18 @@ func (s *Service) Run(ctx context.Context, org, key string, filters map[string]a
 	})
 	if err != nil {
 		_ = s.repo.SetRunStatus(ctx, id, "failed", err.Error())
-		return id, err
+		return err
 	}
-	status := "succeeded"
-	summary := ""
+	status, summary := "succeeded", ""
 	if failed > 0 {
-		status = "partially_failed"
-		summary = fmt.Sprintf("%d row(s) failed mapping", failed)
+		status, summary = "partially_failed", fmt.Sprintf("%d row(s) failed mapping", failed)
 	}
-	if err = s.repo.SetRunStatus(ctx, id, status, summary); err != nil {
-		return id, err
+	return s.repo.SetRunStatus(ctx, id, status, summary)
+}
+func (s *Service) Run(ctx context.Context, org, key string, filters map[string]any) (string, error) {
+	id, err := s.Queue(ctx, org, key, filters)
+	if err != nil {
+		return "", err
 	}
-	return id, nil
+	return id, s.Execute(ctx, org, id, key, filters)
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -55,6 +56,13 @@ type RawRow struct {
 	ID  string
 	Raw map[string]any
 }
+
+type ReplayRow struct {
+	ID, Source string
+	Raw        map[string]any
+}
+
+const CurrentMapperVersion = 1
 
 func (p *Postgres) StorePage(ctx context.Context, runID, source string, page int, rows []map[string]any) ([]RawRow, error) {
 	tx, err := p.Pool.Begin(ctx)
@@ -195,7 +203,7 @@ func (p *Postgres) MapRow(ctx context.Context, org, source, rowID string, row ma
 	if _, err = tx.Exec(ctx, `INSERT INTO canonical_external_refs(organization_id,entity_type,entity_id,external_id,source_key,source_row_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(organization_id,source_system,entity_type,external_id) DO UPDATE SET entity_id=excluded.entity_id,source_key=excluded.source_key,source_row_id=excluded.source_row_id,last_seen_at=now()`, org, mappedEntity, mappedEntityID, mappedExternalID, source, rowID); err != nil {
 		return p.mappingFailure(ctx, rowID, err.Error())
 	}
-	if _, err = tx.Exec(ctx, `UPDATE appfolio_report_rows SET mapping_status='mapped',mapper_version=1,mapped_at=now(),mapping_error=NULL WHERE id=$1`, rowID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE appfolio_report_rows SET mapping_status='mapped',mapper_version=$2,mapped_at=now(),mapping_error=NULL WHERE id=$1`, rowID, CurrentMapperVersion); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -211,16 +219,75 @@ func first(values ...string) string {
 }
 
 func (p *Postgres) mappingFailure(ctx context.Context, rowID, message string) error {
-	_, _ = p.Pool.Exec(ctx, `UPDATE appfolio_report_rows SET mapping_status='failed',mapper_version=1,mapping_error=$2 WHERE id=$1`, rowID, message)
+	_, _ = p.Pool.Exec(ctx, `UPDATE appfolio_report_rows SET mapping_status='failed',mapper_version=$2,mapping_error=$3 WHERE id=$1`, rowID, CurrentMapperVersion, message)
 	_, _ = p.Pool.Exec(ctx, `INSERT INTO sync_errors(run_id,row_id,stage,retryable,code,safe_message) SELECT run_id,id,'mapping',false,'row_mapping_failed',$2 FROM appfolio_report_rows WHERE id=$1`, rowID, message)
 	return fmt.Errorf("mapping row %s: %s", rowID, message)
 }
 
+func (p *Postgres) RowsForReplay(ctx context.Context, org, runID string) ([]ReplayRow, error) {
+	rows, err := p.Pool.Query(ctx, `SELECT rr.id,rr.source_key,rr.raw_row FROM appfolio_report_rows rr JOIN appfolio_report_runs r ON r.id=rr.run_id WHERE r.organization_id=$1 AND r.id=$2 AND (rr.mapping_status='failed' OR coalesce(rr.mapper_version,0)<$3) ORDER BY rr.page_number,rr.row_number`, org, runID, CurrentMapperVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ReplayRow
+	for rows.Next() {
+		var item ReplayRow
+		var raw []byte
+		if err = rows.Scan(&item.ID, &item.Source, &raw); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(raw, &item.Raw); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 type Run struct {
-	ID, SourceKey, Status       string
-	Pages, Rows, Mapped, Failed int
-	StartedAt, FinishedAt       *time.Time
-	ErrorSummary                *string
+	ID           string     `json:"id"`
+	SourceKey    string     `json:"source_key"`
+	Status       string     `json:"status"`
+	Pages        int        `json:"pages_processed"`
+	Rows         int        `json:"rows_received"`
+	Mapped       int        `json:"rows_mapped"`
+	Failed       int        `json:"rows_failed"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+	ErrorSummary *string    `json:"error_summary,omitempty"`
+}
+
+type PendingRun struct {
+	ID, OrganizationID, SourceKey string
+	Filters                       map[string]any
+}
+
+func (p *Postgres) ClaimPendingRun(ctx context.Context) (PendingRun, bool, error) {
+	tx, err := p.Pool.Begin(ctx)
+	if err != nil {
+		return PendingRun{}, false, err
+	}
+	defer tx.Rollback(ctx)
+	var run PendingRun
+	var raw []byte
+	err = tx.QueryRow(ctx, `SELECT id,organization_id,source_key,request_filters FROM appfolio_report_runs WHERE status='pending' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&run.ID, &run.OrganizationID, &run.SourceKey, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PendingRun{}, false, nil
+	}
+	if err != nil {
+		return PendingRun{}, false, err
+	}
+	if err = json.Unmarshal(raw, &run.Filters); err != nil {
+		return PendingRun{}, false, err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE appfolio_report_runs SET status='running',started_at=now() WHERE id=$1`, run.ID); err != nil {
+		return PendingRun{}, false, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return PendingRun{}, false, err
+	}
+	return run, true, nil
 }
 
 func (p *Postgres) ListRuns(ctx context.Context, org string) ([]Run, error) {
@@ -257,17 +324,35 @@ func (p *Postgres) Directory(ctx context.Context, org, kind string) ([]byte, err
 }
 
 type WorkOrder struct {
-	ID, AppFolioID, Status, Property, SourceReport  string
-	Unit, Priority, Type, Description, AssignedUser *string
-	Tenant, Homeowner, Owner, Vendor                *string
-	CostTotal                                       *float64
-	CreatedAt                                       *time.Time
-	LastSyncedAt                                    time.Time
-	SourceRowID                                     string
+	ID           string     `json:"id"`
+	AppFolioID   string     `json:"appfolio_id"`
+	Status       string     `json:"status"`
+	Property     string     `json:"property"`
+	SourceReport string     `json:"source_report"`
+	Unit         *string    `json:"unit,omitempty"`
+	Priority     *string    `json:"priority,omitempty"`
+	Type         *string    `json:"type,omitempty"`
+	Description  *string    `json:"description,omitempty"`
+	AssignedUser *string    `json:"assigned_user,omitempty"`
+	Tenant       *string    `json:"tenant,omitempty"`
+	Homeowner    *string    `json:"homeowner,omitempty"`
+	Owner        *string    `json:"owner,omitempty"`
+	Vendor       *string    `json:"vendor,omitempty"`
+	CostTotal    *float64   `json:"cost_total,omitempty"`
+	CreatedAt    *time.Time `json:"created_at,omitempty"`
+	LastSyncedAt time.Time  `json:"last_synced_at"`
+	SourceRowID  string     `json:"source_row_id"`
 }
 
-func (p *Postgres) ListWorkOrders(ctx context.Context, org string) ([]WorkOrder, error) {
-	rows, err := p.Pool.Query(ctx, `SELECT w.id,w.appfolio_id,w.status,p.name,u.label,w.priority,w.work_order_type,w.description,w.assigned_user,w.created_at,w.last_synced_at,w.source_report,w.source_row_id FROM work_orders w JOIN properties p ON p.id=w.property_id LEFT JOIN units u ON u.id=w.unit_id WHERE w.organization_id=$1 ORDER BY w.last_synced_at DESC LIMIT 200`, org)
+type WorkOrderFilter struct {
+	Query, PropertyID, UnitID, TenantID, Status, Priority, Source string
+	CursorTime                                                    *time.Time
+	CursorID                                                      string
+	Limit                                                         int
+}
+
+func (p *Postgres) ListWorkOrders(ctx context.Context, org string, filter WorkOrderFilter) ([]WorkOrder, error) {
+	rows, err := p.Pool.Query(ctx, `SELECT w.id,w.appfolio_id,w.status,p.name,u.label,w.priority,w.work_order_type,w.description,w.assigned_user,w.created_at,w.last_synced_at,w.source_report,w.source_row_id FROM work_orders w JOIN properties p ON p.id=w.property_id LEFT JOIN units u ON u.id=w.unit_id WHERE w.organization_id=$1 AND ($2='' OR w.status=$2) AND ($3='' OR w.priority=$3) AND ($4='' OR w.source_report=$4) AND ($5='' OR p.appfolio_id=$5) AND ($6='' OR u.appfolio_id=$6) AND ($7='' OR EXISTS(SELECT 1 FROM work_order_participants wp JOIN people pe ON pe.id=wp.person_id WHERE wp.work_order_id=w.id AND wp.role='tenant' AND pe.appfolio_id=$7)) AND ($8='' OR w.appfolio_id ILIKE '%'||$8||'%' OR coalesce(w.description,'') ILIKE '%'||$8||'%' OR p.name ILIKE '%'||$8||'%') AND ($9::timestamptz IS NULL OR (w.last_synced_at,w.id)<($9,$10::uuid)) ORDER BY w.last_synced_at DESC,w.id DESC LIMIT $11`, org, filter.Status, filter.Priority, filter.Source, filter.PropertyID, filter.UnitID, filter.TenantID, filter.Query, filter.CursorTime, nullableString(filter.CursorID), filter.Limit+1)
 	if err != nil {
 		return nil, err
 	}
@@ -281,6 +366,13 @@ func (p *Postgres) ListWorkOrders(ctx context.Context, org string) ([]WorkOrder,
 		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+func nullableString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 func (p *Postgres) GetWorkOrder(ctx context.Context, org, id string, includePrivate bool) (WorkOrder, error) {
 	var w WorkOrder

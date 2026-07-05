@@ -16,6 +16,11 @@ type memoryStore struct {
 	failRow        int
 	row            int
 	mapped, failed int
+	replayRows     []repository.ReplayRow
+}
+
+func (m *memoryStore) RowsForReplay(context.Context, string, string) ([]repository.ReplayRow, error) {
+	return m.replayRows, nil
 }
 
 func (m *memoryStore) CreateRun(context.Context, string, string, map[string]any) (string, error) {
@@ -90,5 +95,14 @@ func TestAllSixMVPFixturesCanRun(t *testing.T) {
 				t.Fatalf("mapped=%d", store.mapped)
 			}
 		})
+	}
+}
+
+func TestReplayUsesStoredRawRows(t *testing.T) {
+	store := &memoryStore{replayRows: []repository.ReplayRow{{ID: "row-1", Source: "property_directory", Raw: map[string]any{"property_id": "P1"}}}}
+	service := New(store, reports.DefaultRegistry(config.Config{}), reports.FixtureRunner{})
+	result, err := service.Replay(context.Background(), "org", "run")
+	if err != nil || result["mapped"] != 1 || store.events[0] != "map" {
+		t.Fatalf("result=%v events=%v err=%v", result, store.events, err)
 	}
 }

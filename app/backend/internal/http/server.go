@@ -2,9 +2,12 @@ package http
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/example/appfolio-ai-assistant/backend/internal/config"
 	"github.com/example/appfolio-ai-assistant/backend/internal/reports"
@@ -27,17 +30,13 @@ func New(cfg config.Config, repo *repository.Postgres, registry reports.Registry
 	e := echo.New()
 	e.HideBanner = true
 	e.Use(middleware.RequestID(), middleware.Recover(), middleware.Secure(), middleware.CORSWithConfig(middleware.CORSConfig{AllowOrigins: []string{cfg.WebOrigin}, AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodOptions}, AllowHeaders: []string{echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID}}))
-	var runner reports.Runner
-	if cfg.AppFolioMode == "fixtures" {
-		runner = reports.FixtureRunner{}
-	} else if cfg.AppFolioBaseURL != "" {
-		runner, _ = reports.NewClient(cfg.AppFolioBaseURL, cfg.AppFolioClientID, cfg.AppFolioClientSecret, cfg.PageSize, cfg.Timeout)
-	}
+	runner, _ := reports.NewConfiguredRunner(cfg)
 	h := handler{repo: repo, registry: registry, sync: syncservice.New(repo, registry, runner)}
 	e.GET("/health/live", func(c echo.Context) error { return c.JSON(200, map[string]string{"status": "ok"}) })
 	e.GET("/health/ready", h.ready)
 	g := e.Group("/api/v1", authenticate(cfg))
 	g.POST("/sync-runs", h.runSync, requireManager)
+	g.POST("/sync-runs/:id/replay", h.replaySync, requireManager)
 	g.GET("/sync-runs", h.listRuns)
 	g.GET("/sync-runs/:id", h.getRun)
 	g.GET("/integration-health", h.health)
@@ -100,11 +99,18 @@ func (h handler) runSync(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return problem(c, 400, "invalid_request", err.Error())
 	}
-	id, err := h.sync.Run(c.Request().Context(), currentActor(c).OrganizationID, req.ReportKey, req.Filters)
+	id, err := h.sync.Queue(c.Request().Context(), currentActor(c).OrganizationID, req.ReportKey, req.Filters)
 	if err != nil {
 		return problem(c, 502, "sync_failed", err.Error())
 	}
-	return c.JSON(201, map[string]string{"id": id})
+	return c.JSON(202, map[string]string{"id": id, "status": "pending"})
+}
+func (h handler) replaySync(c echo.Context) error {
+	result, err := h.sync.Replay(c.Request().Context(), currentActor(c).OrganizationID, c.Param("id"))
+	if err != nil {
+		return problem(c, 500, "replay_failed", err.Error())
+	}
+	return c.JSON(200, result)
 }
 func (h handler) listRuns(c echo.Context) error {
 	items, err := h.repo.ListRuns(c.Request().Context(), currentActor(c).OrganizationID)
@@ -132,11 +138,41 @@ func (h handler) directory(c echo.Context, kind string) error {
 	return c.JSON(200, map[string]any{"items": items})
 }
 func (h handler) listWorkOrders(c echo.Context) error {
-	items, err := h.repo.ListWorkOrders(c.Request().Context(), currentActor(c).OrganizationID)
+	limit := 50
+	if value := c.QueryParam("limit"); value != "" {
+		parsed, parseErr := strconv.Atoi(value)
+		if parseErr != nil || parsed < 1 || parsed > 100 {
+			return problem(c, 400, "invalid_limit", "limit must be 1..100")
+		}
+		limit = parsed
+	}
+	var cursorTime *time.Time
+	cursorID := ""
+	if encoded := c.QueryParam("cursor"); encoded != "" {
+		decoded, decodeErr := base64.RawURLEncoding.DecodeString(encoded)
+		parts := strings.SplitN(string(decoded), "|", 2)
+		if decodeErr != nil || len(parts) != 2 {
+			return problem(c, 400, "invalid_cursor", "cursor is invalid")
+		}
+		parsed, parseErr := time.Parse(time.RFC3339Nano, parts[0])
+		if parseErr != nil {
+			return problem(c, 400, "invalid_cursor", "cursor is invalid")
+		}
+		cursorTime = &parsed
+		cursorID = parts[1]
+	}
+	filter := repository.WorkOrderFilter{Query: c.QueryParam("query"), PropertyID: c.QueryParam("property_id"), UnitID: c.QueryParam("unit_id"), TenantID: c.QueryParam("tenant_id"), Status: c.QueryParam("status"), Priority: c.QueryParam("priority"), Source: c.QueryParam("source"), CursorTime: cursorTime, CursorID: cursorID, Limit: limit}
+	items, err := h.repo.ListWorkOrders(c.Request().Context(), currentActor(c).OrganizationID, filter)
 	if err != nil {
 		return problem(c, 500, "query_failed", err.Error())
 	}
-	return c.JSON(200, map[string]any{"items": items})
+	next := ""
+	if len(items) > limit {
+		last := items[limit-1]
+		next = base64.RawURLEncoding.EncodeToString([]byte(last.LastSyncedAt.Format(time.RFC3339Nano) + "|" + last.ID))
+		items = items[:limit]
+	}
+	return c.JSON(200, map[string]any{"items": items, "next_cursor": nullable(next)})
 }
 func (h handler) getWorkOrder(c echo.Context) error {
 	a := currentActor(c)
@@ -158,4 +194,10 @@ func (h handler) listReports(c echo.Context) error {
 }
 func problem(c echo.Context, status int, code, detail string) error {
 	return c.JSON(status, map[string]any{"type": "about:blank", "title": http.StatusText(status), "status": status, "code": code, "detail": detail, "request_id": c.Response().Header().Get(echo.HeaderXRequestID)})
+}
+func nullable(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
