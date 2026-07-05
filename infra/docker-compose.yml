@@ -6,22 +6,28 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-appfolio}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-appfolio_local_only}
     ports: ["5432:5432"]
-    volumes: ["postgres_data:/var/lib/postgresql/data", "../app/backend/migrations/000001_reports_and_canonical.up.sql:/docker-entrypoint-initdb.d/001.sql:ro"]
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
     healthcheck: {test: ["CMD-SHELL", "pg_isready -U appfolio -d appfolio_ai"], interval: 5s, timeout: 3s, retries: 10}
+  migrate:
+    build: {context: ../app/backend, dockerfile: Dockerfile}
+    command: ["/migrate"]
+    env_file: ../.env
+    environment: {MIGRATIONS_DIR: "/migrations"}
+    depends_on: {postgres: {condition: service_healthy}}
   api:
     build: {context: ../app/backend, dockerfile: Dockerfile}
     env_file: ../.env
     ports: ["8080:8080"]
-    depends_on: {postgres: {condition: service_healthy}}
+    depends_on: {migrate: {condition: service_completed_successfully}}
   worker:
     build: {context: ../app/backend, dockerfile: Dockerfile}
     command: ["/worker"]
     env_file: ../.env
-    depends_on: {postgres: {condition: service_healthy}}
+    depends_on: {migrate: {condition: service_completed_successfully}}
   frontend:
     build: {context: ../app/frontend, dockerfile: Dockerfile}
     environment:
-      NEXT_PUBLIC_API_URL: "http://api:8080"
+      API_INTERNAL_URL: "http://api:8080"
       API_SERVER_TOKEN: ${APP_MANAGER_TOKEN}
     ports: ["3000:3000"]
     depends_on: [api]
