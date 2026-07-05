@@ -18,7 +18,8 @@ Trigger reports in order: `property_directory`, `unit_directory`, `tenant_direct
 
 ```powershell
 $body = @{ report_key = 'property_directory'; filters = @{} } | ConvertTo-Json
-Invoke-RestMethod -Method Post -ContentType application/json -Body $body http://localhost:8080/api/v1/sync-runs
+$headers = @{ Authorization = "Bearer $env:APP_MANAGER_TOKEN" }
+Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json -Body $body http://localhost:8080/api/v1/sync-runs
 ```
 
 Standard filters are allow-listed. Saved UUIDs come from environment variables and saved reports reject runtime filters.

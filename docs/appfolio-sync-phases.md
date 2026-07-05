@@ -8,10 +8,9 @@
 
 ## TODO
 
-- Capture sanitized fixtures and exact column headings for every enabled report.
+- Replace the six synthetic MVP fixtures with sanitized account responses after exact column headings are approved.
 - Supply and validate saved-report UUID environment variables.
 - Confirm standard report filter payloads against the client account.
-- Add rent-roll occupancy and owner/vendor work-order participant mappers after stable join fields are confirmed.
+- Add the disabled rent-roll, homeowner, labor-cost, purchase-order, and financial mappers after stable join fields are confirmed.
 - Replace MVP bearer tokens with production identity-provider/session integration.
 - Add scheduled report execution and raw-row retention automation.
-- Add saved-report UUIDs and sanitized contracts as each custom report is validated.
