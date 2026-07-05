@@ -68,6 +68,9 @@ func NewClient(baseURL, id, secret string, pageSize int, timeout time.Duration) 
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("APPFOLIO_BASE_URL must be an absolute URL")
 	}
+	if u.Scheme != "https" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" {
+		return nil, fmt.Errorf("APPFOLIO_BASE_URL must use HTTPS")
+	}
 	if pageSize < 1 || pageSize > 5000 {
 		return nil, fmt.Errorf("page size must be between 1 and 5000")
 	}
@@ -149,8 +152,8 @@ func (c *Client) resolveURL(reference string) (string, error) {
 		return "", fmt.Errorf("invalid pagination URL: %w", err)
 	}
 	resolved := c.base.ResolveReference(u)
-	if resolved.Scheme != "http" && resolved.Scheme != "https" {
-		return "", errors.New("pagination URL must use HTTP(S)")
+	if resolved.Scheme != "https" && resolved.Hostname() != "localhost" && resolved.Hostname() != "127.0.0.1" {
+		return "", errors.New("pagination URL must use HTTPS outside local tests")
 	}
 	// Cached URLs may use another AppFolio host, but credentials must never be
 	// forwarded to an unrelated domain.

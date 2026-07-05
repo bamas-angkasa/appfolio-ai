@@ -1,6 +1,7 @@
 package reports
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -166,6 +167,84 @@ func TestExpiredCacheIsNotRetried(t *testing.T) {
 	}
 }
 
+func TestRetryAfterAndNetworkRetry(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	var waited time.Duration
+	c.sleep = func(_ context.Context, duration time.Duration) error { waited = duration; return nil }
+	if err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || waited != 2*time.Second {
+		t.Fatalf("calls=%d waited=%s", calls, waited)
+	}
+
+	networkCalls := 0
+	c.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		networkCalls++
+		return nil, errors.New("connection reset")
+	})
+	c.maxRetries = 2
+	c.sleep = func(context.Context, time.Duration) error { return nil }
+	_ = c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+	if networkCalls != 3 {
+		t.Fatalf("network calls=%d", networkCalls)
+	}
+}
+
+func TestLogsAndErrorsRedactSecrets(t *testing.T) {
+	var logs bytes.Buffer
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "next_page_url": server.URL + "/cached?metadata_id=very-secret-token"})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	c.secret = "client-secret-value"
+	c.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+	combined := logs.String()
+	if err != nil {
+		combined += err.Error()
+	}
+	for _, secret := range []string{"client-secret-value", "very-secret-token", "metadata_id"} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("secret %q leaked in %s", secret, combined)
+		}
+	}
+}
+
+func TestPaginationHostBoundary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "next_page_url": "https://evil.example/cached"})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestProductionBaseURLRequiresHTTPS(t *testing.T) {
+	if _, err := NewClient("http://customer.appfolio.com", "id", "secret", 5000, time.Second); err == nil {
+		t.Fatal("insecure production URL accepted")
+	}
+	if _, err := NewClient("https://customer.appfolio.com", "id", "secret", 5000, time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCancellationStopsRetrySleep(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
 	defer server.Close()
@@ -207,3 +286,9 @@ func testClient(t *testing.T, base string) *Client {
 type ioDiscard struct{}
 
 func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return function(request)
+}

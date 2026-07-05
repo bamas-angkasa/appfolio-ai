@@ -11,6 +11,8 @@ registry → runner → 7/15s limiter → report API → next_page_url
 
 Initial report calls are limited to seven per rolling 15 seconds. Cached `next_page_url` requests are not charged to that limiter and are followed immediately because they expire after roughly 30 minutes. Pagination stays enabled and page size never exceeds 5,000.
 
+Standard cached pages use `POST next_page_url` with exactly `{}`; saved-report cached pages use `GET next_page_url`. Reusing the initial standard filters on a cached URL is invalid.
+
 Retries cover 429, 5xx, and transient network failures with bounded exponential backoff and jitter. Authentication, invalid filters, malformed contracts, repeated pagination URLs, and exhausted cached pages fail the run. Logs contain safe identifiers only.
 
 The browser-cookie connector is excluded. Phase 4 may introduce a disabled, read-only adapter for communication history after a separate security review.
