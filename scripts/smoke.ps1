@@ -27,6 +27,10 @@ foreach ($report in @("property_directory", "unit_directory", "tenant_directory"
 
 $inbox = Invoke-RestMethod "$ApiUrl/api/v1/work-orders?status=Open&priority=Urgent&source=work_order&limit=10" -Headers $staffHeaders
 if ($inbox.items.Count -lt 1) { throw "fixture work order is missing from the filtered inbox" }
+if (-not $inbox.items[0].tenant -or -not $inbox.items[0].vendor) { throw "staff inbox is missing linked non-private participants" }
+if ($inbox.items[0].owner -or $inbox.items[0].cost_total) { throw "staff inbox leaked manager-only context" }
+$managerInbox = Invoke-RestMethod "$ApiUrl/api/v1/work-orders?status=Open&priority=Urgent&source=work_order&limit=10" -Headers $managerHeaders
+if (-not $managerInbox.items[0].owner) { throw "manager inbox is missing owner context" }
 $detailAsStaff = Invoke-RestMethod "$ApiUrl/api/v1/work-orders/$($inbox.items[0].id)" -Headers $staffHeaders
 if ($detailAsStaff.owner -or $detailAsStaff.cost_total) { throw "staff response leaked manager-only context" }
 $detailAsManager = Invoke-RestMethod "$ApiUrl/api/v1/work-orders/$($inbox.items[0].id)" -Headers $managerHeaders

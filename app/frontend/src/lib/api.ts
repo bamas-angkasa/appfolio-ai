@@ -15,6 +15,7 @@ export type WorkOrder = {
   vendor?: string;
   cost_total?: number;
   created_at?: string;
+  completed_at?: string;
   last_synced_at: string;
   source_report: string;
   source_row_id: string;

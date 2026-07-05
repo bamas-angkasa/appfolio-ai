@@ -28,6 +28,7 @@ export default async function Page({
             w.cost_total == null ? undefined : `$${w.cost_total.toFixed(2)}`,
           ],
           ["Created", w.created_at],
+          ["Completed", w.completed_at],
           ["Source report", w.source_report],
           ["Raw row reference", w.source_row_id],
           ["Last synced", w.last_synced_at],
