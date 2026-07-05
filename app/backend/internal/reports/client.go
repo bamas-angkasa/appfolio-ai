@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/example/appfolio-ai-assistant/backend/internal/config"
 )
 
 const maxResponseBytes = 64 << 20
@@ -28,6 +30,16 @@ type Runner interface {
 	Run(context.Context, string, Definition, map[string]any, func(int, Page) error) error
 }
 
+func NewConfiguredRunner(cfg config.Config) (Runner, error) {
+	if cfg.AppFolioMode == "fixtures" {
+		return FixtureRunner{}, nil
+	}
+	if cfg.AppFolioBaseURL == "" {
+		return nil, errors.New("APPFOLIO_BASE_URL is required in official mode")
+	}
+	return NewClient(cfg.AppFolioBaseURL, cfg.AppFolioClientID, cfg.AppFolioClientSecret, cfg.PageSize, cfg.Timeout)
+}
+
 type HTTPError struct {
 	StatusCode int
 	RequestID  string
@@ -39,15 +51,16 @@ func (e *HTTPError) Error() string {
 }
 
 type Client struct {
-	base       *url.URL
-	id         string
-	secret     string
-	pageSize   int
-	http       *http.Client
-	limiter    *rollingLimiter
-	logger     *slog.Logger
-	maxRetries int
-	sleep      func(context.Context, time.Duration) error
+	base             *url.URL
+	id               string
+	secret           string
+	pageSize         int
+	http             *http.Client
+	limiter          *rollingLimiter
+	logger           *slog.Logger
+	maxRetries       int
+	maxResponseBytes int64
+	sleep            func(context.Context, time.Duration) error
 }
 
 func NewClient(baseURL, id, secret string, pageSize int, timeout time.Duration) (*Client, error) {
@@ -62,6 +75,7 @@ func NewClient(baseURL, id, secret string, pageSize int, timeout time.Duration) 
 		base: u, id: id, secret: secret, pageSize: pageSize,
 		http: &http.Client{Timeout: timeout}, limiter: newRollingLimiter(7, 15*time.Second),
 		logger: slog.Default(), maxRetries: 3, sleep: sleepContext,
+		maxResponseBytes: maxResponseBytes,
 	}, nil
 }
 
@@ -99,7 +113,12 @@ func (c *Client) Run(ctx context.Context, runID string, d Definition, payload ma
 		if err = consume(pageNumber, page); err != nil {
 			return err
 		}
-		target, method, body = page.NextPageURL, http.MethodGet, nil
+		target = page.NextPageURL
+		if d.Kind == Standard {
+			method, body = http.MethodPost, []byte(`{}`)
+		} else {
+			method, body = http.MethodGet, nil
+		}
 	}
 	return nil
 }
@@ -111,15 +130,14 @@ func (c *Client) initialRequest(d Definition, payload map[string]any) (string, s
 		for key, value := range payload {
 			copyPayload[key] = value
 		}
-		copyPayload["limit"] = c.pageSize
 		copyPayload["paginate_results"] = true
 		encoded, err := json.Marshal(copyPayload)
-		return http.MethodPost, "api/v2/reports/" + d.Endpoint, encoded, err
+		return http.MethodPost, "api/v2/reports/" + d.Endpoint + "?limit=" + strconv.Itoa(c.pageSize), encoded, err
 	case Saved:
 		if d.UUID == "" {
 			return "", "", nil, errors.New("saved report UUID is not configured")
 		}
-		return http.MethodGet, "api/v2/reports/saved/" + url.PathEscape(d.UUID) + ".json", nil, nil
+		return http.MethodGet, "api/v2/reports/saved/" + url.PathEscape(d.UUID) + ".json?limit=" + strconv.Itoa(c.pageSize), nil, nil
 	default:
 		return "", "", nil, fmt.Errorf("unsupported report kind %q", d.Kind)
 	}
@@ -163,11 +181,14 @@ func (c *Client) request(ctx context.Context, method, target string, body []byte
 			}
 			return Page{}, "", requestErr
 		}
-		data, readErr := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes))
+		data, readErr := io.ReadAll(io.LimitReader(res.Body, c.maxResponseBytes+1))
 		res.Body.Close()
 		requestID := res.Header.Get("X-Request-ID")
 		if readErr != nil {
 			return Page{}, requestID, readErr
+		}
+		if int64(len(data)) > c.maxResponseBytes {
+			return Page{}, requestID, fmt.Errorf("report response exceeds %d bytes", c.maxResponseBytes)
 		}
 		retryable := res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500
 		if retryable && attempt < c.maxRetries {

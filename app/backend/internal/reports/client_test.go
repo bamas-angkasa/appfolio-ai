@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -24,16 +25,24 @@ func TestStandardPOSTThenPaginationGET(t *testing.T) {
 			if r.Method != http.MethodPost {
 				t.Errorf("first method=%s", r.Method)
 			}
+			if r.URL.Query().Get("limit") != "5000" {
+				t.Errorf("limit query=%q", r.URL.Query().Get("limit"))
+			}
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			if body["limit"] != float64(5000) || body["paginate_results"] != true {
+			if body["paginate_results"] != true {
 				t.Errorf("body=%v", body)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{map[string]any{"id": 1}}, "next_page_url": server.URL + "/cached?token=secret"})
 			return
 		}
-		if r.Method != http.MethodGet {
+		if r.Method != http.MethodPost {
 			t.Errorf("page method=%s", r.Method)
+		}
+		var pageBody map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&pageBody)
+		if len(pageBody) != 0 || r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("standard page body=%v content_type=%q", pageBody, r.Header.Get("Content-Type"))
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
 	}))
@@ -54,6 +63,9 @@ func TestSavedGETHasNoBody(t *testing.T) {
 		if r.ContentLength > 0 {
 			t.Errorf("saved report had a body")
 		}
+		if r.URL.Query().Get("limit") != "5000" {
+			t.Errorf("limit query=%q", r.URL.Query().Get("limit"))
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
 	}))
 	defer server.Close()
@@ -61,6 +73,30 @@ func TestSavedGETHasNoBody(t *testing.T) {
 	err := c.Run(context.Background(), "run", Definition{Key: "saved", Kind: Saved, UUID: "abc-123"}, nil, func(int, Page) error { return nil })
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSavedPaginationRemainsGET(t *testing.T) {
+	calls := 0
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != http.MethodGet || r.ContentLength > 0 {
+			t.Errorf("saved page method=%s length=%d", r.Method, r.ContentLength)
+		}
+		next := ""
+		if calls == 1 {
+			next = server.URL + "/cached?metadata_id=redacted"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "next_page_url": next})
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	if err := c.Run(context.Background(), "run", Definition{Key: "saved", Kind: Saved, UUID: "uuid"}, nil, func(int, Page) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls=%d", calls)
 	}
 }
 
@@ -104,6 +140,29 @@ func TestMalformedAndMissingResultsRejected(t *testing.T) {
 				t.Fatal("invalid response accepted")
 			}
 		})
+	}
+}
+
+func TestOversizedResponseRejected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"results":[]}`)) }))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	c.maxResponseBytes = 4
+	err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestExpiredCacheIsNotRetried(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(http.StatusGone) }))
+	defer server.Close()
+	c := testClient(t, server.URL)
+	err := c.Run(context.Background(), "run", Definition{Key: "x", Kind: Standard, Endpoint: "x.json"}, map[string]any{}, func(int, Page) error { return nil })
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusGone || httpErr.Retryable || calls != 1 {
+		t.Fatalf("err=%v calls=%d", err, calls)
 	}
 }
 
