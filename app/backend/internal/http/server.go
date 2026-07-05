@@ -162,7 +162,8 @@ func (h handler) listWorkOrders(c echo.Context) error {
 		cursorID = parts[1]
 	}
 	filter := repository.WorkOrderFilter{Query: c.QueryParam("query"), PropertyID: c.QueryParam("property_id"), UnitID: c.QueryParam("unit_id"), TenantID: c.QueryParam("tenant_id"), Status: c.QueryParam("status"), Priority: c.QueryParam("priority"), Source: c.QueryParam("source"), CursorTime: cursorTime, CursorID: cursorID, Limit: limit}
-	items, err := h.repo.ListWorkOrders(c.Request().Context(), currentActor(c).OrganizationID, filter)
+	a := currentActor(c)
+	items, err := h.repo.ListWorkOrders(c.Request().Context(), a.OrganizationID, filter, a.Role == "manager")
 	if err != nil {
 		return problem(c, 500, "query_failed", err.Error())
 	}

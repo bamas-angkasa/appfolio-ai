@@ -69,6 +69,11 @@ func (p *Postgres) UpdateRunCounts(ctx context.Context, id string, mapped, faile
 	return err
 }
 
+func (p *Postgres) RecordRunError(ctx context.Context, runID, stage string, retryable bool, code, message string) error {
+	_, err := p.Pool.Exec(ctx, `INSERT INTO sync_errors(run_id,stage,retryable,code,safe_message) VALUES($1,$2,$3,$4,$5)`, runID, stage, retryable, code, message)
+	return err
+}
+
 type RawRow struct {
 	ID  string
 	Raw map[string]any
@@ -88,18 +93,24 @@ func (p *Postgres) StorePage(ctx context.Context, runID, source string, page int
 	}
 	defer tx.Rollback(ctx)
 	stored := make([]RawRow, 0, len(rows))
+	insertedRows := 0
 	for i, row := range rows {
 		raw, _ := json.Marshal(row)
 		sum := sha256.Sum256(raw)
 		ids := discoverIDs(row)
 		var id string
-		err = tx.QueryRow(ctx, `INSERT INTO appfolio_report_rows(run_id,source_key,page_number,row_number,raw_row,raw_checksum,discovered_ids) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(run_id,page_number,row_number,raw_checksum) DO UPDATE SET raw_row=excluded.raw_row RETURNING id`, runID, source, page, i+1, raw, hex.EncodeToString(sum[:]), ids).Scan(&id)
+		err = tx.QueryRow(ctx, `INSERT INTO appfolio_report_rows(run_id,source_key,page_number,row_number,raw_row,raw_checksum,discovered_ids) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(run_id,page_number,row_number,raw_checksum) DO NOTHING RETURNING id`, runID, source, page, i+1, raw, hex.EncodeToString(sum[:]), ids).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = tx.QueryRow(ctx, `SELECT id FROM appfolio_report_rows WHERE run_id=$1 AND page_number=$2 AND row_number=$3 AND raw_checksum=$4`, runID, page, i+1, hex.EncodeToString(sum[:])).Scan(&id)
+		} else if err == nil {
+			insertedRows++
+		}
 		if err != nil {
 			return nil, err
 		}
 		stored = append(stored, RawRow{ID: id, Raw: row})
 	}
-	if _, err = tx.Exec(ctx, `UPDATE appfolio_report_runs SET pages_processed=GREATEST(pages_processed,$2),rows_received=rows_received+$3 WHERE id=$1`, runID, page, len(rows)); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE appfolio_report_runs SET pages_processed=GREATEST(pages_processed,$2),rows_received=rows_received+$3 WHERE id=$1`, runID, page, insertedRows); err != nil {
 		return nil, err
 	}
 	return stored, tx.Commit(ctx)
@@ -169,7 +180,7 @@ func (p *Postgres) MapRow(ctx context.Context, org, source, rowID string, row ma
 		err = tx.QueryRow(ctx, `INSERT INTO properties(organization_id,appfolio_id,name,address,canonical_checksum,last_synced_at,source_row_id) VALUES($1,$2,$3,NULLIF($4,''),$5,now(),$6) ON CONFLICT(organization_id,appfolio_id) DO UPDATE SET name=CASE WHEN properties.canonical_checksum<>excluded.canonical_checksum THEN excluded.name ELSE properties.name END,address=CASE WHEN properties.canonical_checksum<>excluded.canonical_checksum THEN excluded.address ELSE properties.address END,canonical_checksum=excluded.canonical_checksum,last_seen_at=now(),last_synced_at=now(),source_row_id=excluded.source_row_id RETURNING id`, org, mappedExternalID, value("property_name"), value("address"), checksum, rowID).Scan(&mappedEntityID)
 	case "unit_directory":
 		mappedEntity, mappedExternalID = "unit", value("unit_id")
-		err = tx.QueryRow(ctx, `INSERT INTO units(organization_id,appfolio_id,property_id,label,canonical_checksum,last_synced_at,source_row_id) SELECT $1,$2,p.id,NULLIF($4,''),$5,now(),$6 FROM properties p WHERE p.organization_id=$1 AND p.appfolio_id=$3 ON CONFLICT(organization_id,appfolio_id) DO UPDATE SET property_id=CASE WHEN units.canonical_checksum<>excluded.canonical_checksum THEN excluded.property_id ELSE units.property_id END,label=CASE WHEN units.canonical_checksum<>excluded.canonical_checksum THEN excluded.label ELSE units.label END,canonical_checksum=excluded.canonical_checksum,last_seen_at=now(),last_synced_at=now(),source_row_id=excluded.source_row_id RETURNING id`, org, mappedExternalID, value("property_id"), first(value("unit_name"), value("unit")), checksum, rowID).Scan(&mappedEntityID)
+		err = tx.QueryRow(ctx, `INSERT INTO units(organization_id,appfolio_id,property_id,label,address,canonical_checksum,last_synced_at,source_row_id) SELECT $1,$2,p.id,NULLIF($4,''),NULLIF($5,''),$6,now(),$7 FROM properties p WHERE p.organization_id=$1 AND p.appfolio_id=$3 ON CONFLICT(organization_id,appfolio_id) DO UPDATE SET property_id=CASE WHEN units.canonical_checksum<>excluded.canonical_checksum THEN excluded.property_id ELSE units.property_id END,label=CASE WHEN units.canonical_checksum<>excluded.canonical_checksum THEN excluded.label ELSE units.label END,address=CASE WHEN units.canonical_checksum<>excluded.canonical_checksum THEN excluded.address ELSE units.address END,canonical_checksum=excluded.canonical_checksum,last_seen_at=now(),last_synced_at=now(),source_row_id=excluded.source_row_id RETURNING id`, org, mappedExternalID, value("property_id"), first(value("unit_name"), value("unit")), value("address"), checksum, rowID).Scan(&mappedEntityID)
 	case "tenant_directory", "owner_directory", "vendor_directory":
 		role := map[string]string{"tenant_directory": "tenant", "owner_directory": "owner", "vendor_directory": "vendor"}[source]
 		external := value(role + "_id")
@@ -191,16 +202,24 @@ func (p *Postgres) MapRow(ctx context.Context, org, source, rowID string, row ma
 		if err == nil && role == "vendor" {
 			_, err = tx.Exec(ctx, `INSERT INTO vendors(organization_id,person_id,company_id) VALUES($1,$2,NULLIF($3,'')) ON CONFLICT(organization_id,person_id) DO UPDATE SET company_id=COALESCE(excluded.company_id,vendors.company_id)`, org, mappedEntityID, value("company_id"))
 		}
+		if err == nil && role == "tenant" && value("occupancy_id") != "" {
+			tag, occupancyErr := tx.Exec(ctx, `INSERT INTO tenant_occupancies(organization_id,appfolio_id,tenant_id,unit_id,status,started_at,ended_at,canonical_checksum,last_synced_at,source_row_id) SELECT $1,$2,$3,u.id,NULLIF($5,''),NULLIF($6,'')::date,NULLIF($7,'')::date,$8,now(),$9 FROM units u WHERE u.organization_id=$1 AND u.appfolio_id=$4 ON CONFLICT(organization_id,appfolio_id) DO UPDATE SET tenant_id=excluded.tenant_id,unit_id=excluded.unit_id,status=excluded.status,started_at=excluded.started_at,ended_at=excluded.ended_at,canonical_checksum=excluded.canonical_checksum,last_seen_at=now(),last_synced_at=now(),source_row_id=excluded.source_row_id`, org, value("occupancy_id"), mappedEntityID, value("unit_id"), first(value("tenant_status"), value("status")), value("move_in_date"), value("move_out_date"), checksum, rowID)
+			if occupancyErr != nil {
+				err = occupancyErr
+			} else if tag.RowsAffected() == 0 {
+				err = fmt.Errorf("unit ID %s is not mapped for occupancy %s", value("unit_id"), value("occupancy_id"))
+			}
+		}
 	case "work_order":
 		mappedEntity, mappedExternalID = "work_order", value("work_order_id")
-		err = tx.QueryRow(ctx, `INSERT INTO work_orders(organization_id,appfolio_id,property_id,unit_id,status,priority,work_order_type,description,assigned_user,created_at,canonical_checksum,last_synced_at,source_row_id,source_report) SELECT $1,$2,p.id,u.id,$4,NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),NULLIF($8,''),NULLIF($9,'')::timestamptz,$10,now(),$11,$12 FROM properties p LEFT JOIN units u ON u.organization_id=$1 AND u.appfolio_id=NULLIF($3,'') WHERE p.organization_id=$1 AND p.appfolio_id=$13 AND (NULLIF($3,'') IS NULL OR u.id IS NOT NULL) ON CONFLICT(organization_id,appfolio_id) DO UPDATE SET property_id=excluded.property_id,unit_id=excluded.unit_id,status=excluded.status,priority=excluded.priority,work_order_type=excluded.work_order_type,description=excluded.description,assigned_user=excluded.assigned_user,canonical_checksum=excluded.canonical_checksum,last_seen_at=now(),last_synced_at=now(),source_row_id=excluded.source_row_id RETURNING id`, org, mappedExternalID, value("unit_id"), value("status"), value("priority"), first(value("work_order_type"), value("type")), first(value("description"), value("issue_summary")), value("assigned_user"), first(value("created_date"), value("created_at")), checksum, rowID, source, value("property_id")).Scan(&mappedEntityID)
+		err = tx.QueryRow(ctx, `INSERT INTO work_orders(organization_id,appfolio_id,property_id,unit_id,status,priority,work_order_type,description,assigned_user,created_at,completed_at,canonical_checksum,last_synced_at,source_row_id,source_report) SELECT $1,$2,p.id,u.id,$4,NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),NULLIF($8,''),NULLIF($9,'')::timestamptz,NULLIF($10,'')::timestamptz,$11,now(),$12,$13 FROM properties p LEFT JOIN units u ON u.organization_id=$1 AND u.appfolio_id=NULLIF($3,'') WHERE p.organization_id=$1 AND p.appfolio_id=$14 AND (NULLIF($3,'') IS NULL OR u.id IS NOT NULL) ON CONFLICT(organization_id,appfolio_id) DO UPDATE SET property_id=excluded.property_id,unit_id=excluded.unit_id,status=excluded.status,priority=excluded.priority,work_order_type=excluded.work_order_type,description=excluded.description,assigned_user=excluded.assigned_user,created_at=excluded.created_at,completed_at=excluded.completed_at,canonical_checksum=excluded.canonical_checksum,last_seen_at=now(),last_synced_at=now(),source_row_id=excluded.source_row_id RETURNING id`, org, mappedExternalID, value("unit_id"), value("status"), value("priority"), first(value("work_order_type"), value("type")), first(value("description"), value("issue_summary")), value("assigned_user"), first(value("created_date"), value("created_at")), first(value("completed_date"), value("completed_at")), checksum, rowID, source, value("property_id")).Scan(&mappedEntityID)
 		if err == nil {
 			for role, field := range map[string]string{"tenant": "tenant_id", "homeowner": "homeowner_id", "owner": "owner_id", "vendor": "vendor_id"} {
 				external := value(field)
 				if external == "" {
 					continue
 				}
-				tag, linkErr := tx.Exec(ctx, `INSERT INTO work_order_participants(organization_id,work_order_id,person_id,role) SELECT $1,$2,id,$3 FROM people WHERE organization_id=$1 AND appfolio_type=$3 AND appfolio_id=$4 ON CONFLICT DO NOTHING`, org, mappedEntityID, role, external)
+				tag, linkErr := tx.Exec(ctx, `INSERT INTO work_order_participants(organization_id,work_order_id,person_id,role) SELECT $1,$2,id,$3 FROM people WHERE organization_id=$1 AND appfolio_type=$3 AND appfolio_id=$4 ON CONFLICT(work_order_id,person_id,role) DO UPDATE SET match_method=excluded.match_method,match_confidence=excluded.match_confidence`, org, mappedEntityID, role, external)
 				if linkErr != nil {
 					err = linkErr
 					break
@@ -384,6 +403,7 @@ type WorkOrder struct {
 	Vendor       *string    `json:"vendor,omitempty"`
 	CostTotal    *float64   `json:"cost_total,omitempty"`
 	CreatedAt    *time.Time `json:"created_at,omitempty"`
+	CompletedAt  *time.Time `json:"completed_at,omitempty"`
 	LastSyncedAt time.Time  `json:"last_synced_at"`
 	SourceRowID  string     `json:"source_row_id"`
 }
@@ -395,8 +415,8 @@ type WorkOrderFilter struct {
 	Limit                                                         int
 }
 
-func (p *Postgres) ListWorkOrders(ctx context.Context, org string, filter WorkOrderFilter) ([]WorkOrder, error) {
-	rows, err := p.Pool.Query(ctx, `SELECT w.id,w.appfolio_id,w.status,p.name,u.label,w.priority,w.work_order_type,w.description,w.assigned_user,w.created_at,w.last_synced_at,w.source_report,w.source_row_id FROM work_orders w JOIN properties p ON p.id=w.property_id LEFT JOIN units u ON u.id=w.unit_id WHERE w.organization_id=$1 AND ($2='' OR w.status=$2) AND ($3='' OR w.priority=$3) AND ($4='' OR w.source_report=$4) AND ($5='' OR p.appfolio_id=$5) AND ($6='' OR u.appfolio_id=$6) AND ($7='' OR EXISTS(SELECT 1 FROM work_order_participants wp JOIN people pe ON pe.id=wp.person_id WHERE wp.work_order_id=w.id AND wp.role='tenant' AND pe.appfolio_id=$7)) AND ($8='' OR w.appfolio_id ILIKE '%'||$8||'%' OR coalesce(w.description,'') ILIKE '%'||$8||'%' OR p.name ILIKE '%'||$8||'%') AND ($9::timestamptz IS NULL OR (w.last_synced_at,w.id)<($9,$10::uuid)) ORDER BY w.last_synced_at DESC,w.id DESC LIMIT $11`, org, filter.Status, filter.Priority, filter.Source, filter.PropertyID, filter.UnitID, filter.TenantID, filter.Query, filter.CursorTime, nullableString(filter.CursorID), filter.Limit+1)
+func (p *Postgres) ListWorkOrders(ctx context.Context, org string, filter WorkOrderFilter, includePrivate bool) ([]WorkOrder, error) {
+	rows, err := p.Pool.Query(ctx, `SELECT w.id,w.appfolio_id,w.status,p.name,u.label,w.priority,w.work_order_type,w.description,w.assigned_user,w.created_at,w.completed_at,w.last_synced_at,w.source_report,w.source_row_id,(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='tenant' LIMIT 1),(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='homeowner' LIMIT 1),CASE WHEN $12 THEN (SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='owner' LIMIT 1) END,(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='vendor' LIMIT 1),CASE WHEN $12 THEN (SELECT sum(amount)::float8 FROM work_order_costs c WHERE c.work_order_id=w.id) END FROM work_orders w JOIN properties p ON p.id=w.property_id LEFT JOIN units u ON u.id=w.unit_id WHERE w.organization_id=$1 AND ($2='' OR w.status=$2) AND ($3='' OR w.priority=$3) AND ($4='' OR w.source_report=$4) AND ($5='' OR p.appfolio_id=$5) AND ($6='' OR u.appfolio_id=$6) AND ($7='' OR EXISTS(SELECT 1 FROM work_order_participants wp JOIN people pe ON pe.id=wp.person_id WHERE wp.work_order_id=w.id AND wp.role='tenant' AND pe.appfolio_id=$7)) AND ($8='' OR w.appfolio_id ILIKE '%'||$8||'%' OR coalesce(w.description,'') ILIKE '%'||$8||'%' OR p.name ILIKE '%'||$8||'%') AND ($9::timestamptz IS NULL OR (w.last_synced_at,w.id)<($9,$10::uuid)) ORDER BY w.last_synced_at DESC,w.id DESC LIMIT $11`, org, filter.Status, filter.Priority, filter.Source, filter.PropertyID, filter.UnitID, filter.TenantID, filter.Query, filter.CursorTime, nullableString(filter.CursorID), filter.Limit+1, includePrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +424,7 @@ func (p *Postgres) ListWorkOrders(ctx context.Context, org string, filter WorkOr
 	var out []WorkOrder
 	for rows.Next() {
 		var w WorkOrder
-		if err = rows.Scan(&w.ID, &w.AppFolioID, &w.Status, &w.Property, &w.Unit, &w.Priority, &w.Type, &w.Description, &w.AssignedUser, &w.CreatedAt, &w.LastSyncedAt, &w.SourceReport, &w.SourceRowID); err != nil {
+		if err = rows.Scan(&w.ID, &w.AppFolioID, &w.Status, &w.Property, &w.Unit, &w.Priority, &w.Type, &w.Description, &w.AssignedUser, &w.CreatedAt, &w.CompletedAt, &w.LastSyncedAt, &w.SourceReport, &w.SourceRowID, &w.Tenant, &w.Homeowner, &w.Owner, &w.Vendor, &w.CostTotal); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
@@ -420,6 +440,6 @@ func nullableString(value string) any {
 }
 func (p *Postgres) GetWorkOrder(ctx context.Context, org, id string, includePrivate bool) (WorkOrder, error) {
 	var w WorkOrder
-	err := p.Pool.QueryRow(ctx, `SELECT w.id,w.appfolio_id,w.status,p.name,u.label,w.priority,w.work_order_type,w.description,w.assigned_user,w.created_at,w.last_synced_at,w.source_report,w.source_row_id,(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='tenant' LIMIT 1),(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='homeowner' LIMIT 1),CASE WHEN $3 THEN (SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='owner' LIMIT 1) END,(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='vendor' LIMIT 1),CASE WHEN $3 THEN (SELECT sum(amount)::float8 FROM work_order_costs c WHERE c.work_order_id=w.id) END FROM work_orders w JOIN properties p ON p.id=w.property_id LEFT JOIN units u ON u.id=w.unit_id WHERE w.organization_id=$1 AND w.id=$2`, org, id, includePrivate).Scan(&w.ID, &w.AppFolioID, &w.Status, &w.Property, &w.Unit, &w.Priority, &w.Type, &w.Description, &w.AssignedUser, &w.CreatedAt, &w.LastSyncedAt, &w.SourceReport, &w.SourceRowID, &w.Tenant, &w.Homeowner, &w.Owner, &w.Vendor, &w.CostTotal)
+	err := p.Pool.QueryRow(ctx, `SELECT w.id,w.appfolio_id,w.status,p.name,u.label,w.priority,w.work_order_type,w.description,w.assigned_user,w.created_at,w.completed_at,w.last_synced_at,w.source_report,w.source_row_id,(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='tenant' LIMIT 1),(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='homeowner' LIMIT 1),CASE WHEN $3 THEN (SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='owner' LIMIT 1) END,(SELECT pe.display_name FROM work_order_participants x JOIN people pe ON pe.id=x.person_id WHERE x.work_order_id=w.id AND x.role='vendor' LIMIT 1),CASE WHEN $3 THEN (SELECT sum(amount)::float8 FROM work_order_costs c WHERE c.work_order_id=w.id) END FROM work_orders w JOIN properties p ON p.id=w.property_id LEFT JOIN units u ON u.id=w.unit_id WHERE w.organization_id=$1 AND w.id=$2`, org, id, includePrivate).Scan(&w.ID, &w.AppFolioID, &w.Status, &w.Property, &w.Unit, &w.Priority, &w.Type, &w.Description, &w.AssignedUser, &w.CreatedAt, &w.CompletedAt, &w.LastSyncedAt, &w.SourceReport, &w.SourceRowID, &w.Tenant, &w.Homeowner, &w.Owner, &w.Vendor, &w.CostTotal)
 	return w, err
 }

@@ -65,15 +65,26 @@ func TestPostgresFixtureSyncAndIsolation(t *testing.T) {
 	assertCount(t, ctx, admin, "properties", 1)
 	assertCount(t, ctx, admin, "units", 1)
 	assertCount(t, ctx, admin, "people", 3)
+	assertCount(t, ctx, admin, "tenant_occupancies", 1)
 	assertCount(t, ctx, admin, "work_orders", 1)
 	assertCount(t, ctx, admin, "work_order_participants", 3)
 	for _, key := range keys {
-		if _, err = service.Run(ctx, testOrganization, key, nil); err != nil {
+		var rerunID string
+		if rerunID, err = service.Run(ctx, testOrganization, key, nil); err != nil {
 			t.Fatalf("idempotent %s: %v", key, err)
+		}
+		var status string
+		if err = admin.QueryRow(ctx, `SELECT status FROM appfolio_report_runs WHERE id=$1`, rerunID).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status != "succeeded" {
+			t.Fatalf("idempotent %s status=%s", key, status)
 		}
 	}
 	assertCount(t, ctx, admin, "properties", 1)
 	assertCount(t, ctx, admin, "work_orders", 1)
+	assertLinkedGraph(t, ctx, admin)
+	assertDuplicatePageIsIdempotent(t, ctx, repo, admin)
 	runID, err := repo.CreateRun(ctx, testOrganization, "property_directory", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -97,6 +108,45 @@ func TestPostgresFixtureSyncAndIsolation(t *testing.T) {
 	}
 	if _, err = repo.CreateRun(ctx, "00000000-0000-0000-0000-000000000099", "property_directory", nil); err == nil {
 		t.Fatal("cross-organization insert bypassed RLS")
+	}
+}
+
+func assertLinkedGraph(t *testing.T, ctx context.Context, admin *pgxpool.Pool) {
+	t.Helper()
+	var occupancyLinks, participantLinks int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM tenant_occupancies o JOIN people p ON p.id=o.tenant_id JOIN units u ON u.id=o.unit_id JOIN properties x ON x.id=u.property_id WHERE p.appfolio_id='T-301' AND u.appfolio_id='U-201' AND x.appfolio_id='P-100'`).Scan(&occupancyLinks); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM work_order_participants wp JOIN work_orders w ON w.id=wp.work_order_id JOIN people p ON p.id=wp.person_id WHERE w.appfolio_id='WO-601' AND p.appfolio_id IN ('T-301','O-401','V-501')`).Scan(&participantLinks); err != nil {
+		t.Fatal(err)
+	}
+	if occupancyLinks != 1 || participantLinks != 3 {
+		t.Fatalf("occupancy links=%d participant links=%d", occupancyLinks, participantLinks)
+	}
+}
+
+func assertDuplicatePageIsIdempotent(t *testing.T, ctx context.Context, repo *repository.Postgres, admin *pgxpool.Pool) {
+	t.Helper()
+	runID, err := repo.CreateRun(ctx, testOrganization, "property_directory", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := []map[string]any{{"property_id": "P-DUP", "property_name": "Duplicate Page"}}
+	if _, err = repo.StorePage(ctx, runID, "property_directory", 1, page); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.StorePage(ctx, runID, "property_directory", 1, page); err != nil {
+		t.Fatal(err)
+	}
+	var rowsReceived, rawRows int
+	if err = admin.QueryRow(ctx, `SELECT rows_received FROM appfolio_report_runs WHERE id=$1`, runID).Scan(&rowsReceived); err != nil {
+		t.Fatal(err)
+	}
+	if err = admin.QueryRow(ctx, `SELECT count(*) FROM appfolio_report_rows WHERE run_id=$1`, runID).Scan(&rawRows); err != nil {
+		t.Fatal(err)
+	}
+	if rowsReceived != 1 || rawRows != 1 {
+		t.Fatalf("rows_received=%d raw_rows=%d", rowsReceived, rawRows)
 	}
 }
 

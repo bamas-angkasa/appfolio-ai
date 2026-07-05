@@ -1,1 +1,1 @@
-[{"tenant_id":"T-301","tenant_name":"Ada Tenant","email":"ada@example.test","phone":"+15555550101"}]
+[{"tenant_id":"T-301","occupancy_id":"OC-301","unit_id":"U-201","tenant_name":"Ada Tenant","email":"ada@example.test","phone":"+15555550101","tenant_status":"current","move_in_date":"2026-01-15"}]
