@@ -43,4 +43,21 @@ try {
   if ($_.Exception.Response.StatusCode.value__ -ne 403) { throw }
 }
 
-Write-Host "Smoke test passed: migrations ready, six reports synced, filters work, and private context is role-gated."
+foreach ($directory in @("properties", "units", "tenants", "occupancies", "owners", "vendors")) {
+  $headers = if ($directory -eq "owners") { $managerHeaders } else { $staffHeaders }
+  $page = Invoke-RestMethod "$ApiUrl/api/v1/$directory?page=1&page_size=10" -Headers $headers
+  if ($page.total -lt 1) { throw "$directory canonical directory is empty after successful report sync" }
+}
+$health = Invoke-RestMethod "$ApiUrl/api/v1/integration-health" -Headers $managerHeaders
+foreach ($report in @("property_directory", "unit_directory", "tenant_directory", "owner_directory", "vendor_directory", "work_order")) {
+  $source = $health.report_sources | Where-Object { $_.key -eq $report }
+  if (-not $source -or $source.status -ne "succeeded" -or $source.canonical_count -lt 1) { throw "$report health does not prove a successful canonical sync" }
+}
+try {
+  Invoke-RestMethod "$ApiUrl/api/v1/communications" -Headers $staffHeaders | Out-Null
+  throw "staff unexpectedly accessed communications"
+} catch {
+  if ($_.Exception.Response.StatusCode.value__ -ne 403) { throw }
+}
+
+Write-Host "Smoke test passed: six reports, canonical directories, health evidence, filters, and sensitive-data authorization are correct."

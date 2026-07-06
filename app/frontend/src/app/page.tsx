@@ -12,9 +12,10 @@ export default async function Page({
   searchParams: Promise<WorkOrderSearch>;
 }) {
   const incoming = await searchParams;
-  const response = await api.workOrders(
-    `?${buildWorkOrderQuery(incoming)}`,
-  );
+  const [response,properties,units,tenants] = await Promise.all([
+    api.workOrders(`?${buildWorkOrderQuery(incoming)}`),
+    api.directory("properties",1,100),api.directory("units",1,100),api.directory("tenants",1,100),
+  ]);
   const items = response.items ?? [];
   const { next_cursor } = response;
   return (
@@ -35,21 +36,18 @@ export default async function Page({
           defaultValue={stringValue(incoming.query)}
           placeholder="Search ID, issue, property"
         />
-        <input
+        <select
           name="property_id"
           defaultValue={stringValue(incoming.property_id)}
-          placeholder="Property ID"
-        />
-        <input
+        ><option value="">All properties</option>{properties.items.map(x=><option key={String(x.appfolio_id)} value={String(x.appfolio_id)}>{String(x.name)}</option>)}</select>
+        <select
           name="unit_id"
           defaultValue={stringValue(incoming.unit_id)}
-          placeholder="Unit ID"
-        />
-        <input
+        ><option value="">All units</option>{units.items.map(x=><option key={String(x.appfolio_id)} value={String(x.appfolio_id)}>{String(x.property)} · {String(x.label??x.appfolio_id)}</option>)}</select>
+        <select
           name="tenant_id"
           defaultValue={stringValue(incoming.tenant_id)}
-          placeholder="Tenant ID"
-        />
+        ><option value="">All tenants</option>{tenants.items.map(x=><option key={String(x.appfolio_id)} value={String(x.appfolio_id)}>{String(x.display_name)}</option>)}</select>
         <input
           name="status"
           defaultValue={stringValue(incoming.status)}

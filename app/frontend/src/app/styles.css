@@ -60,6 +60,7 @@ h1 {
   border-radius: 14px;
 }
 .filters input,
+.filters select,
 .filters button {
   min-width: 0;
   padding: 10px 12px;
@@ -67,6 +68,7 @@ h1 {
   border-radius: 8px;
   background: white;
 }
+.tabs {display:flex;flex-wrap:wrap;gap:8px;margin:24px 0}.tabs a{padding:8px 12px;background:white;border:1px solid #dfe5f0;border-radius:8px;text-transform:capitalize}.tabs a.active{background:#334fba;color:white}.record{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));align-items:center;gap:14px;padding:16px;border-bottom:1px solid #e7ebf2}.record div{display:flex;flex-direction:column;gap:4px}.record small{text-transform:capitalize;color:#69758b}.status{border-radius:99px;padding:4px 8px;width:max-content;background:#eef2ff}.status.succeeded{background:#e4f8ec;color:#17633a}.status.failed,.status.partially_failed{background:#ffebeb;color:#8b2525}button{padding:10px 14px;border:0;border-radius:8px;background:#334fba;color:white;font-weight:700}button:disabled{opacity:.5}
 .filters button {
   background: #334fba;
   color: white;

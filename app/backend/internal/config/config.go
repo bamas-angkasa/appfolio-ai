@@ -10,6 +10,7 @@ import (
 
 type Config struct {
 	DatabaseURL, HTTPAddr, WebOrigin, OrganizationID                      string
+	AttachmentRoot                                                        string
 	ManagerToken, StaffToken                                              string
 	AppFolioBaseURL, AppFolioClientID, AppFolioClientSecret, AppFolioMode string
 	PageSize                                                              int
@@ -32,6 +33,7 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("APPFOLIO_MODE must be official or fixtures")
 	}
 	c.OrganizationID = value("APP_ORGANIZATION_ID", "00000000-0000-0000-0000-000000000001")
+	c.AttachmentRoot = value("APPFOLIO_ATTACHMENT_DIR", "/data/attachments")
 	c.ManagerToken, c.StaffToken = os.Getenv("APP_MANAGER_TOKEN"), os.Getenv("APP_STAFF_TOKEN")
 	if c.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")

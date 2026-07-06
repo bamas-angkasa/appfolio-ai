@@ -3,8 +3,10 @@ package http
 import (
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -21,9 +23,10 @@ const actorKey = "actor"
 
 type actor struct{ OrganizationID, Role string }
 type handler struct {
-	repo     *repository.Postgres
-	registry reports.Registry
-	sync     *syncservice.Service
+	repo           *repository.Postgres
+	registry       reports.Registry
+	sync           *syncservice.Service
+	attachmentRoot string
 }
 
 func New(cfg config.Config, repo *repository.Postgres, registry reports.Registry) *echo.Echo {
@@ -31,7 +34,7 @@ func New(cfg config.Config, repo *repository.Postgres, registry reports.Registry
 	e.HideBanner = true
 	e.Use(middleware.RequestID(), middleware.Recover(), middleware.Secure(), middleware.CORSWithConfig(middleware.CORSConfig{AllowOrigins: []string{cfg.WebOrigin}, AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodOptions}, AllowHeaders: []string{echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID}}))
 	runner, _ := reports.NewConfiguredRunner(cfg)
-	h := handler{repo: repo, registry: registry, sync: syncservice.New(repo, registry, runner)}
+	h := handler{repo: repo, registry: registry, sync: syncservice.New(repo, registry, runner), attachmentRoot: cfg.AttachmentRoot}
 	e.GET("/health/live", func(c echo.Context) error { return c.JSON(200, map[string]string{"status": "ok"}) })
 	e.GET("/health/ready", h.ready)
 	g := e.Group("/api/v1", authenticate(cfg))
@@ -47,6 +50,12 @@ func New(cfg config.Config, repo *repository.Postgres, registry reports.Registry
 	g.GET("/tenants", func(c echo.Context) error { return h.directory(c, "tenants") })
 	g.GET("/owners", func(c echo.Context) error { return h.directory(c, "owners") }, requireManager)
 	g.GET("/vendors", func(c echo.Context) error { return h.directory(c, "vendors") })
+	g.GET("/occupancies", func(c echo.Context) error { return h.directory(c, "occupancies") })
+	g.POST("/communication-runs", h.createCommunicationRun, requireManager)
+	g.GET("/communication-runs", h.listCommunicationRuns, requireManager)
+	g.GET("/communications", h.listCommunications, requireManager)
+	g.GET("/communications/:id", h.getCommunication, requireManager)
+	g.GET("/communications/:id/attachments/:attachmentId", h.downloadCommunicationAttachment, requireManager)
 	g.GET("/reports", h.listReports, requireManager)
 	return e
 }
@@ -127,15 +136,15 @@ func (h handler) getRun(c echo.Context) error {
 	return c.JSON(200, item)
 }
 func (h handler) directory(c echo.Context, kind string) error {
-	raw, err := h.repo.Directory(c.Request().Context(), currentActor(c).OrganizationID, kind)
+	page, size, err := pageParams(c)
+	if err != nil {
+		return problem(c, 400, "invalid_pagination", err.Error())
+	}
+	result, err := h.repo.DirectoryPage(c.Request().Context(), currentActor(c).OrganizationID, kind, page, size)
 	if err != nil {
 		return problem(c, 500, "query_failed", err.Error())
 	}
-	var items any
-	if err = json.Unmarshal(raw, &items); err != nil {
-		return problem(c, 500, "encoding_failed", err.Error())
-	}
-	return c.JSON(200, map[string]any{"items": items})
+	return c.JSON(200, result)
 }
 func (h handler) listWorkOrders(c echo.Context) error {
 	limit := 50
@@ -184,11 +193,87 @@ func (h handler) getWorkOrder(c echo.Context) error {
 	return c.JSON(200, item)
 }
 func (h handler) health(c echo.Context) error {
-	runs, err := h.repo.ListRuns(c.Request().Context(), currentActor(c).OrganizationID)
+	sources, err := h.repo.IntegrationHealth(c.Request().Context(), currentActor(c).OrganizationID)
 	if err != nil {
 		return problem(c, 500, "query_failed", err.Error())
 	}
-	return c.JSON(200, map[string]any{"official_source": "appfolio_reports_api", "recent_runs": runs})
+	communicationRuns, _ := h.repo.ListCommunicationRuns(c.Request().Context(), currentActor(c).OrganizationID)
+	return c.JSON(200, map[string]any{"official_source": "appfolio_reports_api", "report_sources": sources, "experimental_source": "browser_cookie", "communication_runs": communicationRuns})
+}
+
+func pageParams(c echo.Context) (int, int, error) {
+	page, size := 1, 50
+	var err error
+	if v := c.QueryParam("page"); v != "" {
+		page, err = strconv.Atoi(v)
+		if err != nil || page < 1 {
+			return 0, 0, fmt.Errorf("page must be positive")
+		}
+	}
+	if v := c.QueryParam("page_size"); v != "" {
+		size, err = strconv.Atoi(v)
+		if err != nil || size < 1 || size > 100 {
+			return 0, 0, fmt.Errorf("page_size must be 1..100")
+		}
+	}
+	return page, size, nil
+}
+
+func (h handler) createCommunicationRun(c echo.Context) error {
+	id, err := h.repo.CreateCommunicationRun(c.Request().Context(), currentActor(c).OrganizationID)
+	if err != nil {
+		if strings.Contains(err.Error(), "one_active_communication_run") {
+			return problem(c, 409, "run_active", "a communication run is already pending or running")
+		}
+		return problem(c, 500, "queue_failed", err.Error())
+	}
+	return c.JSON(202, map[string]string{"id": id, "status": "pending"})
+}
+func (h handler) listCommunicationRuns(c echo.Context) error {
+	items, err := h.repo.ListCommunicationRuns(c.Request().Context(), currentActor(c).OrganizationID)
+	if err != nil {
+		return problem(c, 500, "query_failed", err.Error())
+	}
+	return c.JSON(200, map[string]any{"items": items})
+}
+func (h handler) listCommunications(c echo.Context) error {
+	page, size, err := pageParams(c)
+	if err != nil {
+		return problem(c, 400, "invalid_pagination", err.Error())
+	}
+	items, total, err := h.repo.ListCommunications(c.Request().Context(), currentActor(c).OrganizationID, c.QueryParam("channel"), c.QueryParam("party_id"), c.QueryParam("query"), size, (page-1)*size)
+	if err != nil {
+		return problem(c, 500, "query_failed", err.Error())
+	}
+	var next any
+	if page*size < total {
+		next = page + 1
+	}
+	return c.JSON(200, map[string]any{"items": items, "page": page, "page_size": size, "total": total, "next_page": next})
+}
+func (h handler) getCommunication(c echo.Context) error {
+	item, err := h.repo.GetCommunication(c.Request().Context(), currentActor(c).OrganizationID, c.Param("id"))
+	if err != nil {
+		return problem(c, 404, "not_found", "communication not found")
+	}
+	return c.JSON(200, item)
+}
+func (h handler) downloadCommunicationAttachment(c echo.Context) error {
+	path, name, contentType, err := h.repo.CommunicationAttachment(c.Request().Context(), currentActor(c).OrganizationID, c.Param("id"), c.Param("attachmentId"))
+	if err != nil {
+		return problem(c, 404, "not_found", "attachment not found")
+	}
+	root, err := filepath.Abs(h.attachmentRoot)
+	if err != nil {
+		return problem(c, 500, "storage_error", "attachment storage unavailable")
+	}
+	resolved, err := filepath.Abs(filepath.Join(root, path))
+	if err != nil || resolved == root || !strings.HasPrefix(resolved, root+string(os.PathSeparator)) {
+		return problem(c, 400, "invalid_path", "invalid attachment path")
+	}
+	c.Response().Header().Set(echo.HeaderContentDisposition, `attachment; filename="`+strings.ReplaceAll(filepath.Base(name), `"`, "")+`"`)
+	c.Response().Header().Set(echo.HeaderContentType, contentType)
+	return c.File(resolved)
 }
 func (h handler) listReports(c echo.Context) error {
 	return c.JSON(200, map[string]any{"items": h.registry})

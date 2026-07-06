@@ -4,10 +4,13 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     <html lang="en">
       <body>
         <header>
-          <strong>Maintenance Inbox</strong>
+          <strong>AppFolio Data</strong>
           <nav>
             <a href="/">Work orders</a>
             <a href="/sync-runs">Sync runs</a>
+            <a href="/data/properties">Canonical data</a>
+            <a href="/communications">Communications</a>
+            <a href="/integration-health">Health</a>
           </nav>
         </header>
         <main>{children}</main>
