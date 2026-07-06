@@ -12,9 +12,11 @@ export default async function Page({
   searchParams: Promise<WorkOrderSearch>;
 }) {
   const incoming = await searchParams;
-  const { items, next_cursor } = await api.workOrders(
+  const response = await api.workOrders(
     `?${buildWorkOrderQuery(incoming)}`,
   );
+  const items = response.items ?? [];
+  const { next_cursor } = response;
   return (
     <>
       <div className="title">

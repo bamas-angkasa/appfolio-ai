@@ -343,7 +343,7 @@ func (p *Postgres) ListRuns(ctx context.Context, org string) ([]Run, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Run
+	out := make([]Run, 0)
 	for rows.Next() {
 		var r Run
 		if err = rows.Scan(&r.ID, &r.SourceKey, &r.Status, &r.Pages, &r.Rows, &r.Mapped, &r.Failed, &r.StartedAt, &r.FinishedAt, &r.ErrorSummary); err != nil {
@@ -421,7 +421,7 @@ func (p *Postgres) ListWorkOrders(ctx context.Context, org string, filter WorkOr
 		return nil, err
 	}
 	defer rows.Close()
-	var out []WorkOrder
+	out := make([]WorkOrder, 0)
 	for rows.Next() {
 		var w WorkOrder
 		if err = rows.Scan(&w.ID, &w.AppFolioID, &w.Status, &w.Property, &w.Unit, &w.Priority, &w.Type, &w.Description, &w.AssignedUser, &w.CreatedAt, &w.CompletedAt, &w.LastSyncedAt, &w.SourceReport, &w.SourceRowID, &w.Tenant, &w.Homeowner, &w.Owner, &w.Vendor, &w.CostTotal); err != nil {
