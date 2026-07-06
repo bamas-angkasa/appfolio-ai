@@ -7,7 +7,7 @@ Reports-first AppFolio ingestion and a read-only maintenance inbox. AppFolio is 
 ### Prerequisites
 
 - Go 1.23 or newer
-- Node.js 22 or newer
+- Bun 1.3.14
 - PostgreSQL 16 or newer
 - PowerShell
 
@@ -76,7 +76,7 @@ Run once:
 
 ```powershell
 cd app/frontend
-npm ci
+bun install --frozen-lockfile
 cd ../..
 ```
 
@@ -125,7 +125,7 @@ Open another terminal, load `.env`, then run:
 
 ```powershell
 cd app/frontend
-npm run dev
+bun run dev
 ```
 
 Open `http://localhost:3000`. The frontend reads the local API using `API_INTERNAL_URL` and `API_SERVER_TOKEN`.
