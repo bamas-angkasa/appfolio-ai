@@ -5,26 +5,27 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $goCommand = Get-Command go.exe -ErrorAction SilentlyContinue
-$bunCommand = Get-Command bun.exe -ErrorAction SilentlyContinue
+$npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
 $go = if ($goCommand) { $goCommand.Source } else { "C:\Program Files (x86)\Go\bin\go.exe" }
-$bun = if ($bunCommand) { $bunCommand.Source } else { Join-Path $env:USERPROFILE ".bun\bin\bun.exe" }
+$npm = if ($npmCommand) { $npmCommand.Source } else { "C:\Program Files\nodejs\npm.cmd" }
 if (-not (Test-Path $go)) { throw "Go was not found in PATH or the default installation directory" }
-if (-not (Test-Path $bun)) { throw "Bun was not found in PATH or the default installation directory" }
+if (-not (Test-Path $npm)) { throw "npm was not found in PATH or the default installation directory" }
 $env:GOCACHE = Join-Path (Split-Path -Parent $root) ".cache\go-build"
 $env:GOMODCACHE = Join-Path (Split-Path -Parent $root) ".cache\go-mod"
-$env:BUN_INSTALL_CACHE_DIR = Join-Path (Split-Path -Parent $root) ".cache\bun"
+$env:npm_config_cache = Join-Path (Split-Path -Parent $root) ".cache\npm"
 if ($TestDatabaseUrl) { $env:TEST_DATABASE_URL = $TestDatabaseUrl }
 
 Push-Location (Join-Path $root "app\backend")
 try { & $go test ./...; if ($LASTEXITCODE) { throw "go test failed" }; & $go vet ./...; if ($LASTEXITCODE) { throw "go vet failed" } } finally { Pop-Location }
 Push-Location (Join-Path $root "app\frontend")
 try {
-  & $bun test; if ($LASTEXITCODE) { throw "frontend tests failed" }
-  & $bun run typecheck; if ($LASTEXITCODE) { throw "frontend typecheck failed" }
-  & $bun run build; if ($LASTEXITCODE) { throw "frontend build failed" }
+  $env:Path = "C:\Program Files\nodejs;" + $env:Path
+  & $npm test; if ($LASTEXITCODE) { throw "frontend tests failed" }
+  & $npm run typecheck; if ($LASTEXITCODE) { throw "frontend typecheck failed" }
+  & $npm run build; if ($LASTEXITCODE) { throw "frontend build failed" }
   $auditPassed = $false
   foreach ($attempt in 1..3) {
-    & $bun audit --prod
+    & $npm audit --omit=dev
     if (-not $LASTEXITCODE) { $auditPassed = $true; break }
     Start-Sleep -Seconds $attempt
   }

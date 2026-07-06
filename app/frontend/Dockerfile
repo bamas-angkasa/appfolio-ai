@@ -1,13 +1,12 @@
-FROM oven/bun:1.3.14-alpine AS build
+FROM node:22-alpine AS build
 WORKDIR /app
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
+COPY package.json ./
+RUN npm install
 COPY . .
-RUN bun run build
-
-FROM oven/bun:1.3.14-alpine
+RUN npm run build
+FROM node:22-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build /app ./
 EXPOSE 3000
-CMD ["bun", "run", "start"]
+CMD ["npm","start"]
